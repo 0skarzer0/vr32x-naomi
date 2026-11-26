@@ -1,0 +1,24 @@
+# Nada con copyright: ni ROMs, ni discos, BIOS o imágenes de NAOMI
+*.gen
+*.smd
+*.md.bin
+*.zip
+*.7z
+*.cdi
+*.gdi
+*.iso
+*.bin
+*.bin.gz
+*.vmu
+*.elf
+*.o
+IP.BIN
+romdisk.img
+gamelist.bin
+build/
+work/
+*.32x
+
+# equipo (agy): se sube solo la plantilla; encargos, respuestas, _estado.md y .err se quedan en local
+.agy-tasks/*
+!.agy-tasks/_plantilla.md
