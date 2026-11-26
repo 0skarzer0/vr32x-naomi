@@ -4,6 +4,8 @@ Repositorio nuevo (2026-11-26). Diseño: [docs/diseno.md](docs/diseno.md).
 
 ## Estado
 
+**Cancelado por el usuario (2026-11-26)** tras ver que hace falta un recompilador SH-2 → C. Se deja el estudio por si se retoma.
+
 **Plan corregido (2026-11-26):** el código SH-2 no puede ejecutarse tal cual en el SH-4: el SH-4 de la NAOMI es
 little-endian y el SH-2 del 32X big-endian. Nuevo camino: recompilación estática SH-2 → C + intérprete de respaldo
 (docs/diseno.md, al final). Pendiente de que el usuario decida si sigue adelante con ese tamaño de proyecto.
