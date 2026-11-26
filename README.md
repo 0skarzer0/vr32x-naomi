@@ -1,9 +1,9 @@
 # vr32x-naomi
 
-**Virtua Racing Deluxe** (Sega 32X, 1994) en la **NAOMI 2**, con el código SH-2 del juego ejecutado **nativo** en el
+**Virtua Racing Deluxe** (Sega 32X, 1994) en la **NAOMI 2**, con el código SH-2 del juego **recompilado a C** para el
 SH-4 de la placa (sin emular los SH-2) y el 68000, el Z80 y el sonido de Mega Drive con los núcleos de Gens4All.
 
-**Estado:** empezando la etapa 1 (arranque en Flycast). No hay nada jugable. Diseño en [docs/diseno.md](docs/diseno.md),
+**Estado:** diseño. La idea inicial (ejecutar el código SH-2 tal cual) no vale por el orden de bytes; ahora es una recompilación estática. No hay nada jugable. Diseño en [docs/diseno.md](docs/diseno.md),
 estado y pasos en [HANDOFF.md](HANDOFF.md).
 
 En este repositorio no hay nada con copyright de terceros: ni la ROM, ni BIOS, ni imágenes. La ROM la pone cada uno

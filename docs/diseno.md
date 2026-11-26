@@ -1,5 +1,12 @@
 # Diseño: Virtua Racing Deluxe (32X) en la NAOMI 2
 
+> **Corrección importante (2026-11-26, mismo día):** el plan de abajo de "ejecutar el código SH-2 tal cual en el
+> SH-4" **no funciona**: el SH-4 de la NAOMI (como el de la Dreamcast) arranca en **little-endian**, fijado por una
+> patilla en el reinicio, y el SH-2 del 32X es **big-endian**. El mismo código máquina leído por el SH-4 sale con los
+> bytes de cada instrucción cruzados, y cada `mov.w`/`mov.l` de datos lee los bytes al revés. No hay forma de
+> cambiar el orden de bytes por página en el SH-4. Ver "Camino corregido: recompilación estática" al final. Lo demás
+> (mapa de memoria, registros del 32X, 68000 de Gens4All, pantalla, sonido, volante) sigue valiendo.
+
 Escrito el 2026-11-26, antes de tener nada funcionando. Lo marcado **(medido)** sale de `tools/scan_rom.py` sobre la
 ROM USA; lo demás es plan.
 
@@ -122,3 +129,28 @@ el desensamblado de `sega-vr-disasm`). Tercera etapa: parche para que tome el vo
 - `gens4all-naomi`: Gens4All 4.3 en la NAOMI; `gens4all/src/mem/mem_m68k_32x.inc` y `sega32x.c` (Gens, x86) como
   referencia del 32X desde el 68000.
 - Manuales del 32X en `sega-vr-disasm/docs/32x-hardware-manual*.md`.
+
+## Camino corregido: recompilación estática SH-2 → C
+
+Como con el Daytona (i960 → C), el código de los SH-2 se convierte en C con una herramienta propia y el GCC de la
+Dreamcast lo compila para el SH-4.
+
+- **Memoria con su orden de bytes resuelto en un solo sitio**: macros de lectura/escritura. Dos opciones a medir:
+  guardar todo en palabras de 32 bits ya invertidas (`read32(a)` directo, `read16(a ^ 2)`, `read8(a ^ 3)`: lo más
+  barato), o dejarlo big-endian e invertir en cada acceso (`swap.b`/`swap.w`, tres instrucciones). Los accesos
+  del 68000 a ROM, framebuffer y COMM pasan por funciones propias, así que pueden convertir el formato.
+- **Encontrar el código**: desde las entradas de la cabecera, los vectores (VBR `0x06000000` y `0x06000140`) y las
+  tablas de órdenes (p. ej. `0x06000780`, indexada por COMM0), siguiendo saltos. Las listas de funciones de
+  `sega-vr-disasm` ayudan a comprobar que no falta nada.
+- **Saltos indirectos** (`jmp`/`jsr @Rn`, `braf`): tabla de dirección SH-2 → función C. Lo que no esté traducido cae
+  en un **intérprete SH-2** lento que avisa de la dirección, para añadirla.
+- **Código copiado en marcha**: el esclavo copia parte de su código a la RAM interna (`0xC0000000`). Se traduce el
+  bloque de origen y se asocia a su dirección de ejecución.
+- **Registros del 32X y periféricos del SH-2**: con las macros de memoria ya no hace falta MMU: cada acceso fuera de la
+  RAM normal llama a una función (COMM, VDP, DIVU, DMAC...). Las esperas sobre COMM ceden el procesador ahí.
+- **Coste**: el C recompilado suele ser varias veces más lento que el código original instrucción a instrucción. El
+  SH-4 tiene unas 8 veces el reloj de un SH-2 y el esclavo va al 73 % a 20 fps: hay margen, pero ya no es "sobrado".
+  Hay que medirlo pronto (la división, `mac.l` y el relleno de líneas son lo caliente).
+
+Es un proyecto bastante más grande que el planteado al principio: un recompilador SH-2 (unas 140 instrucciones, con
+huecos de retardo) y un intérprete de respaldo, antes de ver la primera imagen.
