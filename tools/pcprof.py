@@ -35,16 +35,22 @@ def main():
     assert ram[base:base + 7] == b"VRPCPRF", "no está vr_pcprof en el volcado"
     pos = struct.unpack_from("<I", ram, base + 8)[0]
     n = min(pos, 8192)
-    count = collections.Counter()
-    for i in range(n):
-        pc = struct.unpack_from("<I", ram, base + 12 + 8 * i)[0] | 0x80000000
-        if pc < 0x8c000000:
-            pc |= 0x8c000000
+    count, callers = collections.Counter(), collections.defaultdict(collections.Counter)
+
+    def name_of(pc):
+        pc |= 0x80000000
         k = bisect.bisect_right(addrs, pc & 0x9fffffff) - 1
-        count[names[k] if k >= 0 else hex(pc)] += 1
+        return names[k] if k >= 0 else hex(pc)
+
+    for i in range(n):
+        pc, pr = struct.unpack_from("<II", ram, base + 12 + 8 * i)
+        name = name_of(pc)
+        count[name] += 1
+        callers[name][name_of(pr)] += 1
     print(f"{n} muestras")
     for name, c in count.most_common(top):
-        print(f"{100.0 * c / n:5.1f} %  {name}")
+        who = ", ".join(f"{w} {100 * k // c}%" for w, k in callers[name].most_common(2))
+        print(f"{100.0 * c / n:5.1f} %  {name:32} (PR: {who})")
 
 
 if __name__ == "__main__":

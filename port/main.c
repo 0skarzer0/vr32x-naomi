@@ -46,6 +46,7 @@ static volatile uint32_t vblank_count;
 /* perfilador: en cada vblank, el PC y el PR interrumpidos (tools/pcprof.py los cuenta por función) */
 #define PCPROF_N 8192
 struct { char magic[8]; uint32_t pos; uint32_t pc[PCPROF_N][2]; } vr_pcprof = { "VRPCPRF" };
+int vr_pcprof_race_only = 1;   /* solo con los SH-2 parados (carrera y demo) */
 
 static void vblank_irq(uint32_t code, void *data)
 {
@@ -53,7 +54,7 @@ static void vblank_irq(uint32_t code, void *data)
 
 	(void) code;
 	(void) data;
-	if (c) {
+	if (c && (vrde_sh2_off || !vr_pcprof_race_only)) {
 		uint32_t k = vr_pcprof.pos++ % PCPROF_N;
 		vr_pcprof.pc[k][0] = c->pc;
 		vr_pcprof.pc[k][1] = c->pr;
@@ -141,18 +142,119 @@ static void audio_push(const int16_t *samples, int frames)
  * color de la paleta del 32X: en la lista opaca con z creciente (el último tapa a los anteriores, como el pintor),
  * los tramados (sombras, humo) a medias en la translúcida. Fuera de las líneas de la vista 3D (16-207 en carrera)
  * se vuelve a poner la imagen de PicoDrive por encima. */
-static pvr_ptr_t screen_tex;
-static float sx, sy;                         /* de píxeles de la consola a píxeles de pantalla */
+static pvr_ptr_t screen_tex, hud_tex;
+static float sx, sy;
+
+/* ---- el HUD de carrera ----
+ * Lo pinta la rutina del propio maestro (vrde_run_hud, pico/32x/32x.c) en el framebuffer del 32X; este gancho apunta
+ * qué bytes escribe y en qué líneas de la vista 3D (la línea y empieza en el byte 0x4000 + 0x200 y). Tras cada pasada
+ * se monta su imagen (ARGB1555, transparente donde no escribió) y se sube con la imagen del HLE a la que pertenece. */
+#define FB_LINE(y) (0x4000 + 0x200 * (y))
+static uint8_t hud_mask[0x20000];
+static uint8_t hud_rows[256];
+static uint16_t hud_image[224][320] __attribute__((aligned(32)));
+static uint8_t hud_image_rows[224];
+static int hud_ready, hud_shown;
+extern int vrde_hud_runs;
+extern void (*vrde_hud_access_hook)(int is_slave, unsigned int pc, unsigned int address, unsigned int value,
+	int size, int is_write);
+
+static void hud_access(int is_slave, unsigned int pc, unsigned int address, unsigned int value, int size,
+	int is_write)
+{
+	(void) is_slave;
+	(void) pc;
+	address &= ~0x20000000;
+	if (!is_write || address < 0x04000000 || address >= 0x04040000)
+		return;
+	int overwrite = address >= 0x04020000;   /* la misma memoria, pero los bytes 0 no se escriben */
+	for (int i = 0; i < size; i++) {
+		unsigned byte = (value >> (8 * (size - 1 - i))) & 0xFF, off = (address + i) & 0x1FFFF;
+		if (overwrite && byte == 0)
+			continue;
+		hud_mask[off] = byte != 0;
+		if (off >= FB_LINE(0) && off < FB_LINE(224))
+			hud_rows[(off - FB_LINE(0)) / 0x200] = 1;
+	}
+}
+
+static void hud_clear(void)
+{
+	for (int y = 0; y < 224; y++)
+		if (hud_rows[y]) {
+			memset(&hud_mask[FB_LINE(y)], 0, 0x200);
+			hud_rows[y] = 0;
+		}
+}
+
+/* la imagen del HUD desde el framebuffer que acaba de escribir el maestro */
+static void hud_compose(void)
+{
+	const uint16_t *dram = Pico32xMem->dram[msh2.p_dram == Pico32xMem->dram[1]];
+	const uint16_t *pal = Pico32xMem->pal;
+
+	for (int y = 0; y < 224; y++) {
+		if (!hud_rows[y]) {
+			if (hud_image_rows[y]) {
+				memset(hud_image[y], 0, sizeof(hud_image[y]));
+				hud_image_rows[y] = 0;
+			}
+			continue;
+		}
+		for (int x = 0; x < 320; x++) {
+			unsigned off = FB_LINE(y) + x;
+			uint16_t c = 0;
+			if (hud_mask[off]) {
+				uint16_t w = dram[off >> 1];
+				uint16_t p = pal[(off & 1) ? (w & 0xFF) : (w >> 8)];
+				c = 0x8000 | (p & 31) << 10 | ((p >> 5) & 31) << 5 | ((p >> 10) & 31);
+			}
+			hud_image[y][x] = c;
+		}
+		hud_image_rows[y] = 1;
+	}
+	hud_ready = 1;
+}
+
+static void hud_upload(void)
+{
+	for (int y = 0; y < 224; y++)
+		sq_cpy((uint16_t *) hud_tex + y * 512, hud_image[y], sizeof(hud_image[y]));
+	hud_shown = 1;
+}
+
+static void hud_quad(void)
+{
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	pvr_vertex_t v;
+	float u1 = 320.0f / 512.0f, v1 = 224.0f / 256.0f;
+
+	pvr_poly_cxt_txr(&cxt, PVR_LIST_PT_POLY, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, 512, 256, hud_tex,
+		PVR_FILTER_NONE);
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	v.argb = 0xFFFFFFFF;
+	v.oargb = 0;
+	v.z = 300000.0f;
+	v.flags = PVR_CMD_VERTEX;
+	v.x = 0;   v.y = 0;   v.u = 0;  v.v = 0;  pvr_prim(&v, sizeof(v));
+	v.x = 640; v.y = 0;   v.u = u1; v.v = 0;  pvr_prim(&v, sizeof(v));
+	v.x = 0;   v.y = 480; v.u = 0;  v.v = v1; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL;
+	v.x = 640; v.y = 480; v.u = u1; v.v = v1; pvr_prim(&v, sizeof(v));
+}                         /* de píxeles de la consola a píxeles de pantalla */
 
 static void video_init(void)
 {
 	pvr_init_params_t params = {
-		{ PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_0 },
+		{ PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32 },
 		1024 * 1024, 0, 0, 0, 0, 0
 	};
 	pvr_init(&params);
 	pvr_set_bg_color(0, 0, 0);
 	screen_tex = pvr_mem_malloc(512 * 256 * 2);
+	hud_tex = pvr_mem_malloc(512 * 256 * 2);
 }
 
 /* las filas first..last (de la imagen visible) de la imagen de PicoDrive, a profundidad z */
@@ -241,6 +343,10 @@ static void video_frame(const hle_frame_t *frame)
 		screen_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
 	}
 	pvr_list_finish();
+	pvr_list_begin(PVR_LIST_PT_POLY);
+	if (frame != NULL && hud_shown)
+		hud_quad();
+	pvr_list_finish();
 	pvr_list_begin(PVR_LIST_TR_POLY);
 	if (frame != NULL)
 		hle_polygons(frame, PVR_LIST_TR_POLY, 1);
@@ -317,6 +423,8 @@ int main(int argc, char **argv)
 {
 	uint64_t second_start, t0, t1, t2, t3;
 	uint32_t frames_this_second = 0, avg = 0;
+	int md_render_next = 1;
+	const hle_frame_t *draw_list = NULL;
 
 	(void) argc;
 	(void) argv;
@@ -336,6 +444,7 @@ int main(int argc, char **argv)
 	vrde_sh2_off_enable = 1;
 	vrde_comm_write_hook = on_comm_write;
 	vrde_dreq_write_hook = on_dreq_write;
+	vrde_hud_access_hook = hud_access;
 	vr_live.stage = 3;
 	audio_init();
 	vr_live.stage = 4;
@@ -349,18 +458,36 @@ int main(int argc, char **argv)
 
 		vr_live.buttons = buttons;
 		t0 = timer_us_gettime64();
-		/* con los SH-2 parados, PicoDrive no pinta la capa del 32X (la pone el HLE) */
-		if (vrde_sh2_off)
+		/* Con los SH-2 parados, PicoDrive no pinta la capa del 32X (la pone el HLE), y la de Mega Drive solo en el
+		 * cuadro en que el 32X empieza a mostrar una imagen nueva (20 por segundo en carrera): así las dos capas
+		 * cambian juntas y se ahorran dos de cada tres cuadros de dibujo de Mega Drive. */
+		if (vrde_sh2_off) {
 			Pico.video.debug_p |= PVD_KILL_32X;
-		else
+			PicoIn.skipFrame = !md_render_next;
+		} else {
 			Pico.video.debug_p &= ~PVD_KILL_32X;
+			PicoIn.skipFrame = 0;
+		}
 		core_run_frame(buttons);
-		vrde_fake_frame_end();
-		hle_on_frame_end();
+		{
+			int runs = vrde_hud_runs;
+			hud_clear();
+			vrde_fake_frame_end();          /* al acabar una escena: el HUD (vrde_run_hud) y el cambio de imagen */
+			if (vrde_hud_runs != runs)
+				hud_compose();
+		}
+		md_render_next = hle_on_frame_end() != NULL;
+		if (!PicoIn.skipFrame) {
+			draw_list = vrde_sh2_off ? hle_shown() : NULL;
+			if (hud_ready) {
+				hud_upload();
+				hud_ready = 0;
+			}
+		}
 		t1 = timer_us_gettime64();
 		audio_push(core_audio_samples, core_audio_frame_count);
 		t2 = timer_us_gettime64();
-		video_frame(vrde_sh2_off ? hle_shown() : NULL);
+		video_frame(draw_list);
 		t3 = timer_us_gettime64();
 
 		vr_live.emu_us = (uint32_t) (t1 - t0);
