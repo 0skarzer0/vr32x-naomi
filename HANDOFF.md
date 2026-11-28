@@ -25,12 +25,27 @@ Lo que hay:
 - Medidas en RAM: `vr_live` (cuadros/s, µs de emulación, vídeo, audio) y el perfilador `vr_pcprof`
   (`tools/pcprof.py vr.elf RAM.bin`).
 
-**Pendiente, por orden:** (1) el **HUD** de carrera (posición, tiempo, vueltas, velocidad, GAME OVER, EXTEND TIME):
-lo copia el maestro de la ROM con la lista de la escena (`0600C800`, 32 entradas de 16 bytes; rutina `06003CB4`), hay
-que hacerlo en C; (2) **rendimiento** en carrera: el dibujo de Mega Drive es ~45 % (`DrawLayer`, `TileNorm`,
-`FinalizeLine555`): pintarlo solo en los cuadros en que cambia la imagen (20 por segundo); el Z80 ~8 %; (3) los menús
-(8-12 cuadros/s, la selección de circuito la peor); (4) probar en placa, sonido y mandos; (5) la licencia de
-PokaMilkTea si se publica la imagen.
+- **HUD de carrera y de la demo:** con los SH-2 parados, al acabar cada escena `vrde_run_hud` (`32x.c`) hace lo que el
+  maestro hace al final de la orden: la lista de `0600C800` (32 entradas en carrera, 16 en la demo) y, en la demo con
+  3D, la clasificación de `0600C900` (`06004060`, en el intérprete, 6 entradas). Todos los tipos que salen en una
+  partida están en C (bloques 1/10, RLE 7/9/11/12, tiempos 2/3/8, números 4/5/6), comprobados en PC contra el
+  intérprete con el mismo estado (`VRDE_HUD_C=2` en un `vrdetrace` de pruebas: sin diferencias en 9000 cuadros). El
+  13 y lo que falte van al intérprete (vuelta a un `bra .` en `C0000FF0`); los tipos > 13 se saltan. `main.c` apunta
+  qué píxeles escribe y los pone encima (lista punch-through del PowerVR).
+- Rendimiento en Flycast (`vr_live`, piloto automático): carrera ~17 ms por cuadro (52-58 cuadros/s): emulación
+  ~13,8 ms (de ellos el HLE ~3 ms: 9 ms por escena, 20 por segundo), HUD 1,7-2, vídeo 1,3-1,6. Demo 47 cuadros/s.
+  Menús 8-17 cuadros/s (SH-2 interpretados). Recortes hechos: Mega Drive solo en los cuadros con imagen nueva, las
+  cubetas del HLE sin borrar enteras, mapa de bits en la tabla de parches del 68000, subir la imagen solo si cambia.
+  **Ojo: el perfilador por vblank engaña cuando el bucle va enganchado al vblank** (menús): fiarse de los tiempos.
+
+**Imagen para probar en placa (2026-11-28):** `dc-vr32x_dc2naomict.bin.gz` en la carpeta `virtuaracing` del usuario
+(vr32x-naomi 2c8aaac, sin piloto automático), **sin subir a la .251 ni probar en placa**.
+
+**Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
+cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
+~11 ms en Flycast); idea: el FAME en ensamblador del SH-4 de Gens4All (API distinta: trabajo largo); (3) los menús
+(8-17 cuadros/s, la selección de circuito la peor); (4) mandos: el mapa `wheel` vale para probar, quizá uno propio
+(cámara con X/Y/Z); sonido sin escuchar; (5) la licencia de PokaMilkTea si se publica la imagen.
 
 Antes de esto: **experimento en PC** (docs/experimento-sh2off.md, `experiments/sh2off/`): la carrera va con los SH-2
 parados y las imágenes del HLE salen idénticas.
