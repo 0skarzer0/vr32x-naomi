@@ -326,6 +326,73 @@ static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
 	}
 }
 
+#ifdef VR_FPS
+/* Contador arriba a la derecha (VR_CFLAGS=-DVR_FPS), como el de F-Zero X: cuadros emulados por segundo (la
+ * velocidad del juego: 60 = la de la consola), medido cada medio segundo. Verde a 59 o más, amarillo de 30 a 58,
+ * rojo por debajo. */
+static void fps_rect(float x0, float y0, float x1, float y1, uint32_t argb)
+{
+	pvr_vertex_t v;
+
+	v.argb = argb;
+	v.oargb = 0;
+	/* los dígitos delante de su caja; por encima de ~2e5 el PowerVR no distingue la profundidad (probado en Flycast) */
+	v.z = argb == 0xFF202020 ? 150000.0f : 160000.0f;
+	v.u = v.v = 0;
+	v.flags = PVR_CMD_VERTEX;
+	v.x = x0; v.y = y0; pvr_prim(&v, sizeof(v));
+	v.x = x1; v.y = y0; pvr_prim(&v, sizeof(v));
+	v.x = x0; v.y = y1; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL;
+	v.x = x1; v.y = y1; pvr_prim(&v, sizeof(v));
+}
+
+static void fps_draw(void)
+{
+	static const unsigned char seg[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+	static uint64_t last;
+	static uint32_t last_frames, shown = 60;
+	const float W = 12, H = 22, T = 3, GAP = 5, y = 12;
+	uint64_t now = timer_us_gettime64();
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	int digits[3], nd = 0, n;
+	float x;
+	uint32_t col;
+
+	if (last == 0) {
+		last = now;
+		last_frames = vr_live.frames;
+	} else if (now - last >= 500000) {
+		shown = (uint32_t) (((vr_live.frames - last_frames) * 1000000ull + (now - last) / 2) / (now - last));
+		last = now;
+		last_frames = vr_live.frames;
+	}
+	col = shown >= 59 ? 0xFF20FF20 : shown >= 30 ? 0xFFFFFF20 : 0xFFFF3030;
+	pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
+	cxt.gen.culling = PVR_CULLING_NONE;
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	n = shown > 999 ? 999 : (int) shown;
+	do {
+		digits[nd++] = n % 10;
+		n /= 10;
+	} while (n > 0);
+	x = 640 - 12 - nd * (W + GAP) + GAP;
+	fps_rect(x - 4, y - 4, 640 - 8, y + H + 4, 0xFF202020);
+	for (int d = nd - 1; d >= 0; d--, x += W + GAP) {
+		unsigned m = seg[digits[d]];
+		if (m & 0x01) fps_rect(x, y, x + W, y + T, col);
+		if (m & 0x02) fps_rect(x + W - T, y, x + W, y + H / 2, col);
+		if (m & 0x04) fps_rect(x + W - T, y + H / 2, x + W, y + H, col);
+		if (m & 0x08) fps_rect(x, y + H - T, x + W, y + H, col);
+		if (m & 0x10) fps_rect(x, y + H / 2, x + T, y + H, col);
+		if (m & 0x20) fps_rect(x, y, x + T, y + H / 2, col);
+		if (m & 0x40) fps_rect(x, y + (H - T) / 2, x + W, y + (H + T) / 2, col);
+	}
+}
+#endif
+
 static void video_frame(const hle_frame_t *frame)
 {
 	sx = 640.0f / 320.0f;
@@ -347,6 +414,9 @@ static void video_frame(const hle_frame_t *frame)
 		screen_rows(0, frame->view_top - 1, 100000.0f);
 		screen_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
 	}
+#ifdef VR_FPS
+	fps_draw();   /* siempre, también en los menús */
+#endif
 	pvr_list_finish();
 	pvr_list_begin(PVR_LIST_PT_POLY);
 	if (frame != NULL && hud_shown)

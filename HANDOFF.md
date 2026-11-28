@@ -38,8 +38,11 @@ Lo que hay:
   cubetas del HLE sin borrar enteras, mapa de bits en la tabla de parches del 68000, subir la imagen solo si cambia.
   **Ojo: el perfilador por vblank engaña cuando el bucle va enganchado al vblank** (menús): fiarse de los tiempos.
 
-**Imagen para probar en placa (2026-11-28):** `dc-vr32x_dc2naomict.bin.gz` en la carpeta `virtuaracing` del usuario
-(vr32x-naomi 2c8aaac, sin piloto automático, MD5 2a15a153…), **subida a la .251 el 2026-11-28** como `dc-vr32x_dc2naomict.bin.gz` con su fila en el CSV (copia `romsinfo.csv.bak_vr32x`); **sin probar en placa**.
+**En placa (2026-11-28, .251, `dc-vr32x_dc2naomict.bin.gz`):** el usuario: se ve todo bien salvo "un sprite de fondo por
+delante de la carretera" (por mirar); suena (lento); volante y pedales responden muy bien; va lento en carrera y muy lento
+en los menús. Medido con `pk.py` (`vr_live` en `0x8c0f5bc0`): carrera ~46 cuadros/s (emulación 15,9 ms, HUD 2,7, vídeo
+2,2; el HLE 14,8 ms por escena), menús 8,7. **La placa va casi como Flycast** (no 1,8 veces más lenta como en F-Zero X).
+Imagen nueva con contador de cuadros por segundo arriba a la derecha (`VR_CFLAGS=-DVR_FPS`, MD5 234bded3…), subida.
 
 **Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
 cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
@@ -64,7 +67,8 @@ Esclavo: PC por su vector `0x06000544`, pila `0x06010000`; maestro pila `0x0600F
 
 - Compilación en WSL (Ubuntu 22.04), sh-elf GCC 15 en `/opt/toolchains/dc/sh-elf`. `build_vr.sh` compila su propia
   KallistiOS en `$WORK/kos-vr` (por defecto `~/vr-build`). Desde la copia de Windows (saltos CRLF) hay que compilar una
-  copia LF: lo que hizo esta sesión fue copiar el repo a `~/vr32x-src` con `sed 's/$//'` y un clon de dc2naomi en
+  copia LF: lo que hizo esta sesión fue copiar el repo a `~/vr32x-src` con `sed 's/
+$//'` y un clon de dc2naomi en
   `~/vr-build/d2n` (`D2N=...`, `KOS_PATCH=~/fzerox-naomi/kos/kos-9926b70a-naomi_host.patch`).
 - Flycast: como `dc2naomi/tools/flycast/run1.sh` con `FCBIN=/root/flycast/build/flycast FC_SYSM_RAM=1 FC_PEDALS=1
   DUMP=1`; `vr_live` y `vr_pcprof` se leen del volcado `/tmp/ram.bin` (dirección con `sh-elf-nm vr.elf`).
