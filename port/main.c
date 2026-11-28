@@ -39,6 +39,10 @@ struct vr_live {
 	uint32_t audio_under, audio_over;
 	uint32_t m68k_pc, msh2_pc, ssh2_pc;
 	uint32_t stage;              /* hasta dónde llegó el arranque */
+	/* en carrera (SH-2 parados), medias de 64 cuadros en µs: emulación, HUD (rutina + imagen), HLE y subidas,
+	 * espera al PowerVR (tiempo libre) y envío al PowerVR */
+	uint32_t r_core, r_hud, r_post, r_wait, r_video, r_frames;
+	uint32_t hle_us_total, hle_builds;   /* hle_on_dreq_write (construye la lista del HLE): total y cuántas */
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
@@ -326,11 +330,12 @@ static void video_frame(const hle_frame_t *frame)
 {
 	sx = 640.0f / 320.0f;
 	sy = 480.0f / core_visible_lines;
-	/* las filas de core_screen (320 de ancho) a la textura (512 de ancho), por store queues */
-	for (int y = 0; y < CORE_SCREEN_HEIGHT; y++)
-		sq_cpy((uint16_t *) screen_tex + y * 512, core_screen + y * CORE_SCREEN_WIDTH, CORE_SCREEN_WIDTH * 2);
+	/* las filas de core_screen (320 de ancho) a la textura (512 de ancho), por store queues; solo si PicoDrive
+	 * pintó este cuadro */
+	if (!PicoIn.skipFrame)
+		for (int y = 0; y < CORE_SCREEN_HEIGHT; y++)
+			sq_cpy((uint16_t *) screen_tex + y * 512, core_screen + y * CORE_SCREEN_WIDTH, CORE_SCREEN_WIDTH * 2);
 
-	pvr_wait_ready();
 	pvr_scene_begin();
 	pvr_list_begin(PVR_LIST_OP_POLY);
 	if (frame == NULL) {
@@ -416,7 +421,14 @@ static void on_dreq_write(int is_slave, unsigned int address, unsigned int value
 {
 	(void) is_slave;
 	(void) value;
-	hle_on_dreq_write(address);
+	if ((address & 0x1FFF) == ((HLE_SCENE_ADDRESS + HLE_SCENE_SIZE - 2) & 0x1FFF)) {
+		uint64_t t = timer_us_gettime64();
+		hle_on_dreq_write(address);
+		vr_live.hle_us_total += (uint32_t) (timer_us_gettime64() - t);
+		vr_live.hle_builds++;
+	} else {
+		hle_on_dreq_write(address);
+	}
 }
 
 int main(int argc, char **argv)
@@ -469,6 +481,7 @@ int main(int argc, char **argv)
 			PicoIn.skipFrame = 0;
 		}
 		core_run_frame(buttons);
+		uint64_t tc = timer_us_gettime64(), th;
 		{
 			int runs = vrde_hud_runs;
 			hud_clear();
@@ -476,6 +489,7 @@ int main(int argc, char **argv)
 			if (vrde_hud_runs != runs)
 				hud_compose();
 		}
+		th = timer_us_gettime64();
 		md_render_next = hle_on_frame_end() != NULL;
 		if (!PicoIn.skipFrame) {
 			draw_list = vrde_sh2_off ? hle_shown() : NULL;
@@ -487,8 +501,19 @@ int main(int argc, char **argv)
 		t1 = timer_us_gettime64();
 		audio_push(core_audio_samples, core_audio_frame_count);
 		t2 = timer_us_gettime64();
+		pvr_wait_ready();
+		uint64_t tw = timer_us_gettime64();
 		video_frame(draw_list);
 		t3 = timer_us_gettime64();
+		if (vrde_sh2_off) {
+#define EMA(field, v) vr_live.field = vr_live.field - vr_live.field / 64 + (uint32_t) (v)
+			EMA(r_core, tc - t0);
+			EMA(r_hud, th - tc);
+			EMA(r_post, t1 - th);
+			EMA(r_wait, tw - t2);
+			EMA(r_video, t3 - tw);
+			vr_live.r_frames++;
+		}
 
 		vr_live.emu_us = (uint32_t) (t1 - t0);
 		vr_live.audio_us = (uint32_t) (t2 - t1);
