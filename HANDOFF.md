@@ -4,12 +4,36 @@ Repositorio nuevo (2026-11-26). Diseño: [docs/diseno.md](docs/diseno.md).
 
 ## Estado
 
-**Reabierto por otro camino (2026-11-28):** en vez de recompilar los SH-2, partir de
-[PokaMilkTea/VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced) (PicoDrive + el 3D
-de la carrera reescrito en C, "HLE"). **Comprobado en PC: la carrera funciona con los SH-2 parados** y un maestro falso
-que contesta al 68000; las 2163 imágenes del HLE salen idénticas. Detalle, cifras y lo que falta (HUD, menús con SH-2,
-licencia) en [docs/experimento-sh2off.md](docs/experimento-sh2off.md); reproducirlo:
-`bash experiments/sh2off/run.sh ROM.32x` (WSL, ~1 min). Siguiente: decidir con el usuario si se lleva a la NAOMI 2.
+**El port en marcha (2026-11-28), solo en Flycast, sin probar en placa.** `build_vr.sh ROM.32x|.zip [OUT.bin]` compila
+el núcleo de [PokaMilkTea/VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced)
+(PicoDrive + el 3D de la carrera en C, "HLE"; commit 99b5ff9, se clona) con `port/vrde-naomi.patch` y el front end
+`port/main.c` sobre KallistiOS 9926b70a + NAOMI_HOST (el parche de fzerox-naomi), y lo empaqueta con dc2naomi
+(perfiles `vr32x` / `vr32x_dbg`, mandos `wheel`). Disco: IP.BIN, 1ST_READ.BIN y la ROM del usuario (VR.32X).
+
+Lo que hay:
+- **Menús, título, logos y selección:** PicoDrive entero con los SH-2 interpretados. 8-12 cuadros/s en Flycast. Atajos
+  (en `vrde-naomi.patch`, comprobados en PC sin cambiar el resultado): las esperas del maestro (COMM0, `06000460`) y del
+  esclavo (COMM2 con retardo, `06000592`/`06000608`) duermen al SH-2 como una espera de COMM detectada; la espera del
+  FIFO del PWM (voz "SEGA", `0600424E`) salta el tiempo; el retardo fijo del borrado del framebuffer (`06004508`,
+  ROM `0x24508`) pasa de 125 vueltas a 1.
+- **Carrera (orden 2) y demo (orden 5): sin SH-2.** El maestro falso (`memory.c`, docs/experimento-sh2off.md) contesta
+  al 68000 y copia la escena; PicoDrive pinta solo Mega Drive (`PVD_KILL_32X`) y `main.c` dibuja la lista del HLE con
+  el PowerVR (lista opaca con z creciente = orden del pintor; los tramados a medias en la translúcida). En Flycast la
+  carrera se juega entera (piloto automático `VR_CFLAGS=-DVR_AUTOPAD`) a 38-50 cuadros/s.
+- Volante y pedales en analógico (`analog.c` de PokaMilkTea): stick X y gatillos del mando de Dreamcast que da el mapa
+  `wheel`. Sonido por un stream del AICA a 22 050 Hz (sin escuchar todavía).
+- Medidas en RAM: `vr_live` (cuadros/s, µs de emulación, vídeo, audio) y el perfilador `vr_pcprof`
+  (`tools/pcprof.py vr.elf RAM.bin`).
+
+**Pendiente, por orden:** (1) el **HUD** de carrera (posición, tiempo, vueltas, velocidad, GAME OVER, EXTEND TIME):
+lo copia el maestro de la ROM con la lista de la escena (`0600C800`, 32 entradas de 16 bytes; rutina `06003CB4`), hay
+que hacerlo en C; (2) **rendimiento** en carrera: el dibujo de Mega Drive es ~45 % (`DrawLayer`, `TileNorm`,
+`FinalizeLine555`): pintarlo solo en los cuadros en que cambia la imagen (20 por segundo); el Z80 ~8 %; (3) los menús
+(8-12 cuadros/s, la selección de circuito la peor); (4) probar en placa, sonido y mandos; (5) la licencia de
+PokaMilkTea si se publica la imagen.
+
+Antes de esto: **experimento en PC** (docs/experimento-sh2off.md, `experiments/sh2off/`): la carrera va con los SH-2
+parados y las imágenes del HLE salen idénticas.
 
 Antes: **cancelado (2026-11-26)** al ver que la idea de ejecutar el código SH-2 tal cual no vale (el SH-4 de la NAOMI
 es little-endian y el SH-2 big-endian) y que hacía falta un recompilador SH-2 → C (docs/diseno.md, al final). El POC de
@@ -23,8 +47,12 @@ Esclavo: PC por su vector `0x06000544`, pila `0x06010000`; maestro pila `0x0600F
 
 ## Entorno
 
-- Compilación en WSL (Ubuntu 22.04): sh-elf en `/opt/toolchains/dc/sh-elf`, KallistiOS 680d1862 con `NAOMI_HOST` y
-  `-m4-single-only` en `~/g4a-build/kos` (la de `gens4all-naomi/build_gens4all.sh`).
+- Compilación en WSL (Ubuntu 22.04), sh-elf GCC 15 en `/opt/toolchains/dc/sh-elf`. `build_vr.sh` compila su propia
+  KallistiOS en `$WORK/kos-vr` (por defecto `~/vr-build`). Desde la copia de Windows (saltos CRLF) hay que compilar una
+  copia LF: lo que hizo esta sesión fue copiar el repo a `~/vr32x-src` con `sed 's/$//'` y un clon de dc2naomi en
+  `~/vr-build/d2n` (`D2N=...`, `KOS_PATCH=~/fzerox-naomi/kos/kos-9926b70a-naomi_host.patch`).
+- Flycast: como `dc2naomi/tools/flycast/run1.sh` con `FCBIN=/root/flycast/build/flycast FC_SYSM_RAM=1 FC_PEDALS=1
+  DUMP=1`; `vr_live` y `vr_pcprof` se leen del volcado `/tmp/ram.bin` (dirección con `sh-elf-nm vr.elf`).
 - Desensamblar el código SH-2: `sh-elf-objdump -D -b binary -m sh2 --endian=big --adjust-vma=0x06000000`.
 - Imagen NAOMI: `dc2naomi/build.sh` con el perfil `gens4all_dbg` (registro de la KallistiOS en pantalla) mientras no
   haya perfil propio.

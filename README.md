@@ -3,17 +3,22 @@
 **Virtua Racing Deluxe** (Sega 32X, 1994) en la **NAOMI 2**, con el código SH-2 del juego **recompilado a C** para el
 SH-4 de la placa (sin emular los SH-2) y el 68000, el Z80 y el sonido de Mega Drive con los núcleos de Gens4All.
 
-**Estado:** reabierto (2026-11-28) por otro camino: el 3D en C de
-[VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced) en lugar de los SH-2.
-Comprobado en PC que la carrera va con los SH-2 parados ([docs/experimento-sh2off.md](docs/experimento-sh2off.md)).
-No hay nada jugable en la NAOMI. El camino del recompilador SH-2 → C (cancelado el 2026-11-26) queda en el diseño. Diseño en [docs/diseno.md](docs/diseno.md),
-estado y pasos en [HANDOFF.md](HANDOFF.md).
+**Estado:** en marcha (2026-11-28), solo en Flycast: el núcleo de
+[VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced) (PicoDrive + el 3D de la
+carrera en C) sobre KallistiOS. Los menús van con los SH-2 interpretados (lentos); la carrera y la demo, sin SH-2, con
+el 3D dibujado por el PowerVR (38-50 cuadros/s en Flycast). Falta el HUD de carrera y probarlo en placa. Estado y
+pasos en [HANDOFF.md](HANDOFF.md).
+
+Compilar (WSL): `bash build_vr.sh "Virtua Racing Deluxe (USA).32x"` (o el `.zip`) → `build/vr32x_dc2naomict.bin.gz`
+para el mueble del Crazy Taxi. Necesita `../dc2naomi` (perfil `vr32x`) y `../fzerox-naomi` (parche de KallistiOS).
 
 En este repositorio no hay nada con copyright de terceros: ni la ROM, ni BIOS, ni imágenes. La ROM la pone cada uno
 (`Virtua Racing Deluxe (USA).32x`) y los parches se aplican al cargarla.
 
 ## Herramientas
 
+- `build_vr.sh`, `port/`: el port (front end `port/main.c`, cambios al núcleo en `port/vrde-naomi.patch`).
+- `tools/pcprof.py vr.elf RAM.bin`: cuenta por función las muestras del perfilador del port.
 - `tools/scan_rom.py ROM.32x|ROM.zip`: cabecera 32X y lo que el código SH-2 usa que no corre igual en un SH-4.
 
 - `experiments/sh2off/`: el experimento de la carrera sin SH-2 (parche sobre VirtuaRacingDeluxeEnhanced, `run.sh`
@@ -28,4 +33,5 @@ En este repositorio no hay nada con copyright de terceros: ni la ROM, ni BIOS, n
 - **Matías Zanolli** y colaboradores de [sega-vr-disasm](https://github.com/matiaszanolli/sega-vr-disasm) (MIT): el
   desensamblado y la documentación del juego, sin los que esto no se plantearía.
 - **TapamN** (Gens4All), **Stéphane Dallongeville** (Gens), **Oscar Orallo** (FAME), **Richard Mitton** (RAZE).
-- [KallistiOS](https://github.com/KallistiOS/KallistiOS).
+- [KallistiOS](https://github.com/KallistiOS/KallistiOS) y [zlib](https://github.com/madler/zlib) (Jean-loup Gailly y
+  Mark Adler).

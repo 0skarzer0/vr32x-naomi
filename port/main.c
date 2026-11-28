@@ -1,0 +1,387 @@
+/*
+ * main.c - Virtua Racing Deluxe (32X) en la NAOMI 2: el front end de KallistiOS para el núcleo de
+ * VirtuaRacingDeluxeEnhanced (PicoDrive + HLE) de PokaMilkTea.
+ *
+ * Fase 1: PicoDrive tal cual (68000, Z80, YM2612, PSG, PWM y los dos SH-2 interpretados); su imagen (Mega Drive + 32X,
+ * RGB565) se sube a una textura y el PowerVR la escala a pantalla completa. El sonido va a un stream del AICA. El mando
+ * de Dreamcast (el mueble lo da con el mapa "wheel" del residente de dc2naomi) se traduce al pad de 6 botones, y el
+ * volante y los pedales van en analógico con analog.c. Las medidas (tiempo por cuadro de cada parte) quedan en
+ * vr_live, para leerlas desde un volcado de RAM o la Raspberry.
+ */
+#include <kos.h>
+#include <dc/sound/stream.h>
+#include <dc/spu.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "pico/pico_int.h"
+#include "platform/common/input_pico.h"
+#include "core.h"
+#include "analog.h"
+#include "hle.h"
+
+extern int vrde_sh2_off_enable, vrde_sh2_off;
+void vrde_fake_frame_end(void);
+
+#define ROM_PATH    "/cd/VR.32X"
+#define SAMPLE_RATE 22050
+
+/* ---- medidas, en RAM (tools/live.py las lee) ---- */
+struct vr_live {
+	char magic[8];               /* "VRLIVE1" */
+	uint32_t frames;             /* cuadros emulados */
+	uint32_t vblanks;
+	uint32_t emu_us, video_us, audio_us;   /* el último cuadro */
+	uint32_t emu_us_avg;         /* media de los últimos 64 cuadros (x1) */
+	uint32_t fps_x10;            /* cuadros emulados por segundo, x10, del último segundo */
+	uint32_t sh2_off;            /* 1 mientras los SH-2 están parados (fases siguientes) */
+	uint32_t buttons, joyx, rtrig, ltrig;
+	uint32_t audio_under, audio_over;
+	uint32_t m68k_pc, msh2_pc, ssh2_pc;
+	uint32_t stage;              /* hasta dónde llegó el arranque */
+} vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
+
+static volatile uint32_t vblank_count;
+
+/* perfilador: en cada vblank, el PC y el PR interrumpidos (tools/pcprof.py los cuenta por función) */
+#define PCPROF_N 8192
+struct { char magic[8]; uint32_t pos; uint32_t pc[PCPROF_N][2]; } vr_pcprof = { "VRPCPRF" };
+
+static void vblank_irq(uint32_t code, void *data)
+{
+	irq_context_t *c = irq_get_context();
+
+	(void) code;
+	(void) data;
+	if (c) {
+		uint32_t k = vr_pcprof.pos++ % PCPROF_N;
+		vr_pcprof.pc[k][0] = c->pc;
+		vr_pcprof.pc[k][1] = c->pr;
+	}
+	vblank_count++;
+	vr_live.vblanks = vblank_count;
+	thd_schedule(true);
+}
+
+/* ---- sonido: un stream del AICA en modo directo (store queues; la DMA de G2 no acaba en la NAOMI) ---- */
+#define AFIFO 8192                 /* cuadros estéreo, potencia de 2 */
+#define ASTREAM_BYTES 4096
+static uint32_t afifo[AFIFO];
+static volatile unsigned ahead, atail;
+static snd_stream_hnd_t astream = SND_STREAM_INVALID;
+
+static size_t audio_fill(snd_stream_hnd_t h, uintptr_t left, uintptr_t right, size_t req)
+{
+	static int16_t bl[2048] __attribute__((aligned(32))), br[2048] __attribute__((aligned(32)));
+	unsigned n = req / 4, avail = ahead - atail, tail = atail, i;
+
+	(void) h;
+	if (n > 2048)
+		n = 2048;
+	for (i = 0; i < n; i++) {
+		uint32_t v = i < avail ? afifo[(tail + i) & (AFIFO - 1)] : 0;
+		bl[i] = (int16_t) (v & 0xFFFF);
+		br[i] = (int16_t) (v >> 16);
+	}
+	if (avail < n)
+		vr_live.audio_under++;
+	atail = tail + (avail < n ? avail : n);
+	spu_memload_sq(left & 0x1FFFFF, bl, n * 2);
+	spu_memload_sq(right & 0x1FFFFF, br, n * 2);
+	return n * 4;
+}
+
+static void *audio_thread(void *p)
+{
+	(void) p;
+	for (;;) {
+		snd_stream_poll(astream);
+		thd_sleep(5);
+	}
+	return NULL;
+}
+
+static void audio_init(void)
+{
+	if (snd_stream_init_ex(2, 0) < 0) {
+		printf("vr: snd_stream_init_ex falló: sin sonido\n");
+		return;
+	}
+	astream = snd_stream_alloc(NULL, ASTREAM_BYTES);
+	if (astream == SND_STREAM_INVALID) {
+		printf("vr: snd_stream_alloc falló: sin sonido\n");
+		return;
+	}
+	snd_stream_set_callback_direct(astream, audio_fill);
+	snd_stream_volume(astream, 255);
+	snd_stream_start(astream, SAMPLE_RATE, 1);
+	thd_create(true, audio_thread, NULL);
+}
+
+static void audio_push(const int16_t *samples, int frames)
+{
+	unsigned head = ahead, room = AFIFO - (head - atail);
+	const uint32_t *src = (const uint32_t *) samples;
+
+	if (astream == SND_STREAM_INVALID)
+		return;
+	if ((unsigned) frames > room) {
+		vr_live.audio_over++;
+		frames = room;
+	}
+	for (int i = 0; i < frames; i++)
+		afifo[(head + i) & (AFIFO - 1)] = src[i];
+	ahead = head + frames;
+}
+
+/* ---- vídeo ----
+ * Fondo: la imagen de PicoDrive (core_screen, RGB565) en una textura de 512x256, a pantalla completa. Con los SH-2
+ * parados (carrera y demo), PicoDrive pinta solo la capa de Mega Drive (el cielo, el fondo) y encima van los
+ * polígonos del HLE (hle.c: la misma lista que harían los SH-2, en el orden en que la pintarían), cada uno con su
+ * color de la paleta del 32X: en la lista opaca con z creciente (el último tapa a los anteriores, como el pintor),
+ * los tramados (sombras, humo) a medias en la translúcida. Fuera de las líneas de la vista 3D (16-207 en carrera)
+ * se vuelve a poner la imagen de PicoDrive por encima. */
+static pvr_ptr_t screen_tex;
+static float sx, sy;                         /* de píxeles de la consola a píxeles de pantalla */
+
+static void video_init(void)
+{
+	pvr_init_params_t params = {
+		{ PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_0 },
+		1024 * 1024, 0, 0, 0, 0, 0
+	};
+	pvr_init(&params);
+	pvr_set_bg_color(0, 0, 0);
+	screen_tex = pvr_mem_malloc(512 * 256 * 2);
+}
+
+/* las filas first..last (de la imagen visible) de la imagen de PicoDrive, a profundidad z */
+static void screen_rows(int first, int last, float z)
+{
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	pvr_vertex_t v;
+	float u1 = 320.0f / 512.0f, v0 = (core_visible_top + first) / 256.0f,
+		v1 = (core_visible_top + last + 1) / 256.0f, y0 = first * sy, y1 = (last + 1) * sy;
+
+	if (last < first)
+		return;
+	pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 512, 256, screen_tex,
+		PVR_FILTER_NONE);
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	v.argb = 0xFFFFFFFF;
+	v.oargb = 0;
+	v.z = z;
+	v.flags = PVR_CMD_VERTEX;
+	v.x = 0;   v.y = y0; v.u = 0;  v.v = v0; pvr_prim(&v, sizeof(v));
+	v.x = 640; v.y = y0; v.u = u1; v.v = v0; pvr_prim(&v, sizeof(v));
+	v.x = 0;   v.y = y1; v.u = 0;  v.v = v1; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL;
+	v.x = 640; v.y = y1; v.u = u1; v.v = v1; pvr_prim(&v, sizeof(v));
+}
+
+static uint32_t x32_argb(int index, uint32_t alpha)
+{
+	uint16_t c = Pico32xMem->pal[index];   /* BGR555, bit 15 = prioridad */
+	uint32_t r = (c & 31) << 3, g = ((c >> 5) & 31) << 3, b = ((c >> 10) & 31) << 3;
+	return alpha << 24 | (r | r >> 5) << 16 | (g | g >> 5) << 8 | (b | b >> 5);
+}
+
+/* los polígonos de una lista (opacos o tramados) como abanicos de triángulos */
+static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
+{
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	pvr_vertex_t v;
+
+	pvr_poly_cxt_col(&cxt, list);
+	cxt.gen.shading = PVR_SHADE_FLAT;
+	cxt.gen.culling = PVR_CULLING_NONE;
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	v.oargb = 0;
+	v.u = v.v = 0;
+	for (int i = 0; i < frame->count; i++) {
+		const hle_polygon_t *p = &frame->polygons[i];
+		int n = p->vertex_count, order[4] = { 1, 2, 0, 3 };   /* abanico 0-1-2, 0-2-3 como tira 1-2-0-3 */
+
+		if (((p->colour & 2) != 0) != dithered || p->drawn_with == HLE_EXACT_VERTICES_ONLY || n < 3)
+			continue;
+		v.argb = x32_argb(p->colour >> 8, dithered ? 0x80 : 0xFF);
+		v.z = 2.0f + i;
+		for (int k = 0; k < n; k++) {
+			int c = order[k];
+			v.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+			v.x = (160 + p->x[c] + 0.5f) * sx;
+			v.y = (112 - p->y[c] + 0.5f) * sy;
+			pvr_prim(&v, sizeof(v));
+		}
+	}
+}
+
+static void video_frame(const hle_frame_t *frame)
+{
+	sx = 640.0f / 320.0f;
+	sy = 480.0f / core_visible_lines;
+	/* las filas de core_screen (320 de ancho) a la textura (512 de ancho), por store queues */
+	for (int y = 0; y < CORE_SCREEN_HEIGHT; y++)
+		sq_cpy((uint16_t *) screen_tex + y * 512, core_screen + y * CORE_SCREEN_WIDTH, CORE_SCREEN_WIDTH * 2);
+
+	pvr_wait_ready();
+	pvr_scene_begin();
+	pvr_list_begin(PVR_LIST_OP_POLY);
+	if (frame == NULL) {
+		screen_rows(0, core_visible_lines - 1, 1.0f);
+	} else {
+		screen_rows(0, core_visible_lines - 1, 1.0f);
+		hle_polygons(frame, PVR_LIST_OP_POLY, 0);
+		/* fuera de la vista 3D, la imagen de PicoDrive por encima */
+		screen_rows(0, frame->view_top - 1, 100000.0f);
+		screen_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
+	}
+	pvr_list_finish();
+	pvr_list_begin(PVR_LIST_TR_POLY);
+	if (frame != NULL)
+		hle_polygons(frame, PVR_LIST_TR_POLY, 1);
+	pvr_list_finish();
+	pvr_scene_finish();
+}
+
+/* ---- mando: el de Dreamcast al pad de 6 botones del juego ----
+ * Con el mapa "wheel" del residente: volante = stick X (y la cruceta en los topes), acelerador = gatillo R, freno =
+ * gatillo L, palanca = B/A, START; con START pulsado, palanca = arriba/abajo, freno = X, acelerador = Y.
+ * El juego: B acelera, A frena, X/Y/Z cambian la cámara, la cruceta mueve los menús. El volante y los pedales van
+ * además en analógico (analog.c), como en el PC. */
+#ifdef VR_AUTOPAD
+/* piloto automático para pruebas (VR_CFLAGS=-DVR_AUTOPAD): botones por cuadro emulado, como el guion de vrdetrace;
+ * START por los menús y luego acelerar (B) con algún giro */
+static uint16_t autopad(uint32_t frame)
+{
+	static const struct { uint32_t from, to; uint16_t buttons; } steps[] = {
+		{ 500, 506, 1 << GBTN_START }, { 900, 906, 1 << GBTN_START }, { 1100, 1106, 1 << GBTN_START },
+		{ 1200, 1206, 1 << GBTN_START },
+		{ 1700, 2000, 1 << GBTN_B }, { 2000, 2040, 1 << GBTN_B | 1 << GBTN_LEFT }, { 2040, 2400, 1 << GBTN_B },
+		{ 2400, 2450, 1 << GBTN_B | 1 << GBTN_RIGHT }, { 2450, 0xFFFFFFFF, 1 << GBTN_B },
+	};
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+		if (frame >= steps[i].from && frame < steps[i].to)
+			return steps[i].buttons;
+	return 0;
+}
+#endif
+
+static uint16_t pad_read(void)
+{
+	maple_device_t *dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+	cont_state_t *st;
+	uint16_t b = 0;
+
+	if (dev == NULL || (st = (cont_state_t *) maple_dev_status(dev)) == NULL)
+		return 0;
+	if (st->buttons & CONT_A) b |= 1 << GBTN_A;
+	if (st->buttons & CONT_B) b |= 1 << GBTN_B;
+	if (st->buttons & CONT_X) b |= 1 << GBTN_X;
+	if (st->buttons & CONT_Y) b |= 1 << GBTN_Y;
+	if (st->buttons & CONT_C) b |= 1 << GBTN_C;
+	if (st->buttons & CONT_Z) b |= 1 << GBTN_Z;
+	if (st->buttons & CONT_START) b |= 1 << GBTN_START;
+	if (st->buttons & CONT_DPAD_UP) b |= 1 << GBTN_UP;
+	if (st->buttons & CONT_DPAD_DOWN) b |= 1 << GBTN_DOWN;
+	if (st->buttons & CONT_DPAD_LEFT) b |= 1 << GBTN_LEFT;
+	if (st->buttons & CONT_DPAD_RIGHT) b |= 1 << GBTN_RIGHT;
+	vr_live.joyx = (uint32_t) st->joyx;
+	vr_live.rtrig = st->rtrig;
+	vr_live.ltrig = st->ltrig;
+	/* en analógico: el stick (-128..127, negativo = izquierda) y los gatillos (0..255) */
+	analog_set_input(analog_stick_target(st->joyx * 256, 10),
+		analog_trigger_amount(st->rtrig * 128, 8), analog_trigger_amount(st->ltrig * 128, 8));
+	return b;
+}
+
+/* el HLE sigue al juego por los ganchos de COMM y DREQ del núcleo (pico.h) */
+static void on_comm_write(int writer, unsigned int pc, unsigned int offset, unsigned int value, int size)
+{
+	(void) pc;
+	hle_on_comm_write(writer, offset, value, size);
+}
+
+static void on_dreq_write(int is_slave, unsigned int address, unsigned int value)
+{
+	(void) is_slave;
+	(void) value;
+	hle_on_dreq_write(address);
+}
+
+int main(int argc, char **argv)
+{
+	uint64_t second_start, t0, t1, t2, t3;
+	uint32_t frames_this_second = 0, avg = 0;
+
+	(void) argc;
+	(void) argv;
+	printf("vr: Virtua Racing Deluxe (vr32x-naomi), arranque\n");
+	vr_live.stage = 1;
+	video_init();
+	vblank_handler_add(vblank_irq, NULL);
+	vr_live.stage = 2;
+	if (core_init(ROM_PATH, SAMPLE_RATE) != 0) {
+		printf("vr: no se puede cargar %s\n", ROM_PATH);
+		vr_live.stage = 0xDEAD;
+		for (;;)
+			thd_sleep(1000);
+	}
+	analog_install();
+	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
+	vrde_sh2_off_enable = 1;
+	vrde_comm_write_hook = on_comm_write;
+	vrde_dreq_write_hook = on_dreq_write;
+	vr_live.stage = 3;
+	audio_init();
+	vr_live.stage = 4;
+
+	second_start = timer_us_gettime64();
+	for (;;) {
+		uint16_t buttons = pad_read();
+#ifdef VR_AUTOPAD
+		buttons |= autopad(vr_live.frames);
+#endif
+
+		vr_live.buttons = buttons;
+		t0 = timer_us_gettime64();
+		/* con los SH-2 parados, PicoDrive no pinta la capa del 32X (la pone el HLE) */
+		if (vrde_sh2_off)
+			Pico.video.debug_p |= PVD_KILL_32X;
+		else
+			Pico.video.debug_p &= ~PVD_KILL_32X;
+		core_run_frame(buttons);
+		vrde_fake_frame_end();
+		hle_on_frame_end();
+		t1 = timer_us_gettime64();
+		audio_push(core_audio_samples, core_audio_frame_count);
+		t2 = timer_us_gettime64();
+		video_frame(vrde_sh2_off ? hle_shown() : NULL);
+		t3 = timer_us_gettime64();
+
+		vr_live.emu_us = (uint32_t) (t1 - t0);
+		vr_live.audio_us = (uint32_t) (t2 - t1);
+		vr_live.video_us = (uint32_t) (t3 - t2);
+		avg = avg - avg / 64 + vr_live.emu_us;
+		vr_live.emu_us_avg = avg / 64;
+		vr_live.frames++;
+		vr_live.m68k_pc = SekPc;
+		vr_live.msh2_pc = msh2.pc;
+		vr_live.ssh2_pc = ssh2.pc;
+		vr_live.sh2_off = vrde_sh2_off;
+		frames_this_second++;
+		if (t3 - second_start >= 1000000) {
+			vr_live.fps_x10 = (uint32_t) (frames_this_second * 10000000ull / (t3 - second_start));
+			printf("vr: %u.%u cuadros/s, 68k+sh2 %u us, audio %u us, vídeo %u us\n",
+				(unsigned) vr_live.fps_x10 / 10, (unsigned) vr_live.fps_x10 % 10, (unsigned) vr_live.emu_us_avg,
+				(unsigned) vr_live.audio_us, (unsigned) vr_live.video_us);
+			frames_this_second = 0;
+			second_start = t3;
+		}
+	}
+	return 0;
+}
