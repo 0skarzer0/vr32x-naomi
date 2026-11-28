@@ -1,0 +1,154 @@
+diff --git a/src/vrdetrace.c b/src/vrdetrace.c
+index 08dc8f6..8d7c23c 100644
+--- a/src/vrdetrace.c
++++ b/src/vrdetrace.c
+@@ -215,6 +215,8 @@ static void print_dreq_block(void)
+ 	dreq_block.word_count = 0;
+ }
+ 
++extern int vrde_sh2_off_enable, vrde_sh2_off;
++void vrde_fake_frame_end(void);
+ static int logging_traffic;   /* -c is active this frame */
+ static int checking_hle;      /* -h is active */
+ 
+@@ -431,6 +433,8 @@ static void note_vertex_offsets(const hle_frame_t *hle)
+ 	}
+ }
+ 
++static FILE *open_ppm(const char *path, int width, int height);
++static void bgr555_to_rgb888(uint16_t colour, unsigned char rgb[3]);
+ static void check_hle_picture(int frame, const hle_frame_t *hle)
+ {
+ 	note_vertex_offsets(hle);
+@@ -440,6 +444,23 @@ static void check_hle_picture(int frame, const hle_frame_t *hle)
+ 	for (int i = 0; i < hle->count; i++)
+ 		sh2_draw_polygon(image, &hle->polygons[i], hle->view_top, hle->view_bottom);
+ 
++	{   /* VRDE experiment: every HLE picture, 8-bit, for comparing runs; ppm too */
++		static FILE *all;
++		if (!all) all = fopen("hle_all.bin", "wb");
++		fwrite(&frame, sizeof(frame), 1, all);
++		fwrite(image, 1, sizeof(image), all);
++		if (frame % 300 < 3) {
++			char path[40];
++			snprintf(path, sizeof(path), "hleimg_%06d.ppm", frame);
++			FILE *f = open_ppm(path, SH2_SCREEN_WIDTH, SH2_SCREEN_HEIGHT);
++			for (int i = 0; i < SH2_SCREEN_WIDTH * SH2_SCREEN_HEIGHT; i++) {
++				unsigned char rgb[3];
++				bgr555_to_rgb888(Pico32xMem->pal[image[i]], rgb);
++				fwrite(rgb, 1, 3, f);
++			}
++			fclose(f);
++		}
++	}
+ 	int compared, same;
+ 	hlecheck_compare(hle, image, &compared, &same);
+ 	printf("H %06d polygons %d pixels %d same %d\n", frame, hle->count, compared, same);
+@@ -728,8 +749,11 @@ int main(int argc, char **argv)
+ 	int state_count = 0;
+ 
+ 	int option;
+-	while ((option = getopt(argc, argv, "n:p:w:c:a:m:s:d:v:h:l:r:xj:g:b:k:")) != -1) {
+-		if (option == 'n') {
++	int sh2_off_from = -1;
++	while ((option = getopt(argc, argv, "n:p:w:c:a:m:s:d:v:h:l:r:xj:g:b:k:o:")) != -1) {
++		if (option == 'o') {
++			sh2_off_from = atoi(optarg);
++		} else if (option == 'n') {
+ 			frame_count = atoi(optarg);
+ 		} else if (option == 'p' && script_length < MAX_SCRIPT_ENTRIES) {
+ 			script[script_length] = parse_button_change(optarg);
+@@ -858,7 +882,9 @@ int main(int argc, char **argv)
+ 		int logging_accesses = logging && access_range_count > 0;
+ 		vrde_sh2_access_hook = logging_accesses || checking_hle ? on_sh2_access : NULL;
+ 
++		vrde_sh2_off_enable = sh2_off_from >= 0 && current_frame >= sh2_off_from;
+ 		core_run_frame(pressed);
++		vrde_fake_frame_end();
+ 
+ 		if (logging) {
+ 			print_dreq_block();
+diff --git a/third_party/picodrive/pico/32x/32x.c b/third_party/picodrive/pico/32x/32x.c
+index 52b0f7b..2e07f93 100644
+--- a/third_party/picodrive/pico/32x/32x.c
++++ b/third_party/picodrive/pico/32x/32x.c
+@@ -473,9 +473,11 @@ static void p32x_run_events(unsigned int until)
+       oldest, event_time_next);
+ }
+ 
++extern int vrde_sh2_off;
+ static void run_sh2(SH2 *sh2, unsigned int m68k_cycles)
+ {
+   unsigned int cycles, done;
++  if (vrde_sh2_off) { sh2->m68krcycles_done += m68k_cycles; return; }  // VRDE experiment
+ 
+   pevt_log_sh2_o(sh2, EVT_RUN_START);
+   sh2->state |= SH2_STATE_RUN;
+diff --git a/third_party/picodrive/pico/32x/memory.c b/third_party/picodrive/pico/32x/memory.c
+index 3b3342a..e2187f7 100644
+--- a/third_party/picodrive/pico/32x/memory.c
++++ b/third_party/picodrive/pico/32x/memory.c
+@@ -385,8 +385,55 @@ out:
+   return Pico32x.regs[a / 2];
+ }
+ 
++// VRDE experiment: the SH2s off in races, the master's replies faked
++int vrde_sh2_off_enable, vrde_sh2_off, vrde_fake_done_after = 3;
++static int vrde_fifo_idx, vrde_scene_frames = -1;
++static void vrde_fake_comm(u32 a)
++{
++  u16 *r = Pico32x.regs;
++  if (!vrde_sh2_off_enable || (a & 0x3e) != 0x20 || (r[0x20/2] >> 8) != 1)
++    return;
++  if ((r[0x20/2] & 0xff) == 2) {
++    vrde_sh2_off = 1;
++    r[0x22/2] = (r[0x22/2] & 0xff00) | 2;     // the master's ack
++    vrde_fifo_idx = 0;
++    vrde_scene_frames = -1;
++  } else
++    vrde_sh2_off = 0;
++}
++void vrde_fake_frame_end(void)
++{
++  u16 *r = Pico32x.regs;
++  if (!vrde_sh2_off || vrde_scene_frames < 0)
++    return;
++  if (++vrde_scene_frames < vrde_fake_done_after)
++    return;
++  vrde_scene_frames = -1;
++  r[0x20/2] &= 0x00ff;                          // COMM0 high: idle
++  r[0x22/2] = (r[0x22/2] & 0xff00) | 1;         // COMM1 low: picture finished
++  if (vrde_comm_write_hook)
++    vrde_comm_write_hook(1, 0, 0x23, 1, 1);
++  Pico32x.pending_fb ^= P32XV_FS;
++}
++
+ static void dreq0_write(u16 *r, u32 d)
+ {
++  if (vrde_sh2_off) {   // VRDE experiment: the scene straight into SDRAM 0600C000
++    if (!(r[6 / 2] & P32XS_68S))
++      return;
++    if (vrde_fifo_idx < 0xA00 / 2) {
++      ((u16 *)Pico32xMem->sdram)[0xC000 / 2 + vrde_fifo_idx] = d;
++      if (vrde_dreq_write_hook)
++        vrde_dreq_write_hook(0, 0x2600C000 + 2 * vrde_fifo_idx, d);
++    }
++    vrde_fifo_idx++;
++    r[0x10 / 2]--;
++    if (r[0x10 / 2] == 0) {
++      r[6 / 2] &= ~P32XS_68S;
++      vrde_scene_frames = 0;
++    }
++    return;
++  }
+   if (!(r[6 / 2] & P32XS_68S)) {
+     elprintf(EL_32X|EL_ANOMALY, "DREQ FIFO w16 without 68S?");
+     return; // ignored - tested
+@@ -543,6 +590,7 @@ static void p32x_reg_write8(u32 a, u32 d)
+           p32x_sh2_poll_event(a, &sh2s[1], SH2_STATE_CPOLL, cycles);
+           sh2_poll_write(a & ~1, r[a / 2], cycles, NULL);
+         }
++        vrde_fake_comm(a);
+       }
+       return;
+     case 0x30:

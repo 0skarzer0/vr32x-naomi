@@ -4,11 +4,17 @@ Repositorio nuevo (2026-11-26). Diseño: [docs/diseno.md](docs/diseno.md).
 
 ## Estado
 
-**Cancelado por el usuario (2026-11-26)** tras ver que hace falta un recompilador SH-2 → C. Se deja el estudio por si se retoma.
+**Reabierto por otro camino (2026-11-28):** en vez de recompilar los SH-2, partir de
+[PokaMilkTea/VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced) (PicoDrive + el 3D
+de la carrera reescrito en C, "HLE"). **Comprobado en PC: la carrera funciona con los SH-2 parados** y un maestro falso
+que contesta al 68000; las 2163 imágenes del HLE salen idénticas. Detalle, cifras y lo que falta (HUD, menús con SH-2,
+licencia) en [docs/experimento-sh2off.md](docs/experimento-sh2off.md); reproducirlo:
+`bash experiments/sh2off/run.sh ROM.32x` (WSL, ~1 min). Siguiente: decidir con el usuario si se lleva a la NAOMI 2.
 
-**Plan corregido (2026-11-26):** el código SH-2 no puede ejecutarse tal cual en el SH-4: el SH-4 de la NAOMI es
-little-endian y el SH-2 del 32X big-endian. Nuevo camino: recompilación estática SH-2 → C + intérprete de respaldo
-(docs/diseno.md, al final). Pendiente de que el usuario decida si sigue adelante con ese tamaño de proyecto.
+Antes: **cancelado (2026-11-26)** al ver que la idea de ejecutar el código SH-2 tal cual no vale (el SH-4 de la NAOMI
+es little-endian y el SH-2 big-endian) y que hacía falta un recompilador SH-2 → C (docs/diseno.md, al final). El POC de
+Dreamcast publicado en Dreamcast-Talk (2026-11-26, 20 fps) es un programa de KallistiOS cerrado con un recompilador y
+la ROM dentro; no hay código publicado.
 
 Lo que sí está hecho: cabecera y análisis de la ROM (`tools/scan_rom.py`); arranque del maestro desensamblado:
 `0x06000280` salta por el vector 0 de su VBR; inicializa, escribe `M_OK` en COMM0 y espera en `0x06000452` a que el
@@ -31,6 +37,10 @@ Ver `tools/scan_rom.py` y docs/diseno.md: código SH-2 en ROM `0x20000` (48 KB) 
 `0x06000280` VBR `0x06000000`; esclavo PC `0x06000288` VBR `0x06000140`.
 
 ## Siguientes pasos
+
+Con el camino nuevo (HLE): ver "Lo que falta" en docs/experimento-sh2off.md. Los pasos de abajo son del camino del
+recompilador, aparcado.
+
 
 1. Recompilador: descubrir el código desde entradas, vectores y tablas de órdenes; emitir C con macros de memoria.
 2. Intérprete SH-2 de respaldo para lo no traducido.
