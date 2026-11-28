@@ -39,7 +39,7 @@ Lo que hay:
   **Ojo: el perfilador por vblank engaña cuando el bucle va enganchado al vblank** (menús): fiarse de los tiempos.
 
 **Imagen para probar en placa (2026-11-28):** `dc-vr32x_dc2naomict.bin.gz` en la carpeta `virtuaracing` del usuario
-(vr32x-naomi 2c8aaac, sin piloto automático), **sin subir a la .251 ni probar en placa**.
+(vr32x-naomi 2c8aaac, sin piloto automático, MD5 2a15a153…), **subida a la .251 el 2026-11-28** como `dc-vr32x_dc2naomict.bin.gz` con su fila en el CSV (copia `romsinfo.csv.bak_vr32x`); **sin probar en placa**.
 
 **Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
 cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
