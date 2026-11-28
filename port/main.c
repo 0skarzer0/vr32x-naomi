@@ -540,16 +540,12 @@ int main(int argc, char **argv)
 
 		vr_live.buttons = buttons;
 		t0 = timer_us_gettime64();
-		/* Con los SH-2 parados, PicoDrive no pinta la capa del 32X (la pone el HLE), y la de Mega Drive solo en el
-		 * cuadro en que el 32X empieza a mostrar una imagen nueva (20 por segundo en carrera): así las dos capas
-		 * cambian juntas y se ahorran dos de cada tres cuadros de dibujo de Mega Drive. */
-		if (vrde_sh2_off) {
-			Pico.video.debug_p |= PVD_KILL_32X;
-			PicoIn.skipFrame = !md_render_next;
-		} else {
-			Pico.video.debug_p &= ~PVD_KILL_32X;
-			PicoIn.skipFrame = 0;
-		}
+		/* Con los SH-2 parados, PicoDrive sigue componiendo Mega Drive y 32X: el framebuffer tiene las líneas de la
+		 * vista 3D borradas a 0 (vrde_run_hud, como hace el juego), las franjas de arriba y abajo que dejó el juego
+		 * (negras con prioridad en carrera) y el HUD; el 3D lo pone el HLE encima. Solo pinta en el cuadro en que el
+		 * 32X empieza a mostrar una imagen nueva (20 por segundo en carrera): así todo cambia a la vez y se ahorran
+		 * dos de cada tres cuadros de dibujo. */
+		PicoIn.skipFrame = vrde_sh2_off ? !md_render_next : 0;
 		core_run_frame(buttons);
 		uint64_t tc = timer_us_gettime64(), th;
 		{

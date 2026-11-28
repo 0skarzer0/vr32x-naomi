@@ -39,10 +39,15 @@ Lo que hay:
   **Ojo: el perfilador por vblank engaña cuando el bucle va enganchado al vblank** (menús): fiarse de los tiempos.
 
 **En placa (2026-11-28, .251, `dc-vr32x_dc2naomict.bin.gz`):** el usuario: se ve todo bien salvo "un sprite de fondo por
-delante de la carretera" (por mirar); suena (lento); volante y pedales responden muy bien; va lento en carrera y muy lento
+delante de la carretera" (la banda verde de abajo: arreglado, ver abajo); suena (lento); volante y pedales responden muy bien; va lento en carrera y muy lento
 en los menús. Medido con `pk.py` (`vr_live` en `0x8c0f5bc0`): carrera ~46 cuadros/s (emulación 15,9 ms, HUD 2,7, vídeo
 2,2; el HLE 14,8 ms por escena), menús 8,7. **La placa va casi como Flycast** (no 1,8 veces más lenta como en F-Zero X).
-Imagen nueva con contador de cuadros por segundo arriba a la derecha (`VR_CFLAGS=-DVR_FPS`, MD5 234bded3…), subida.
+Imagen nueva con contador de cuadros por segundo arriba a la derecha (`VR_CFLAGS=-DVR_FPS`), subida.
+**Franjas de arriba y abajo (arreglado el 2026-11-28):** el "sprite de fondo delante de la carretera" era la capa de
+Mega Drive (el suelo verde) en las líneas 208-223, porque se apagaba la capa del 32X. En el juego, las líneas 0-15 y
+208-223 del framebuffer tienen el color 1 (negro con prioridad) y el HUD encima; las de la vista (16-207) se borran a 0
+en cada orden (`060044F6`, maestro y esclavo). Ahora `vrde_run_hud` borra esas líneas como el juego y PicoDrive
+compone las dos capas; el HLE va encima dentro de la vista. Imagen subida a la .251 (con contador).
 
 **Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
 cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,

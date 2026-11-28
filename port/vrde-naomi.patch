@@ -187,7 +187,7 @@ index c965ac6..de35e41 100644
  static u32 initialised = 0;
  
 diff --git a/third_party/picodrive/pico/32x/32x.c b/third_party/picodrive/pico/32x/32x.c
-index 52b0f7b..6f1a170 100644
+index 52b0f7b..d76f5fc 100644
 --- a/third_party/picodrive/pico/32x/32x.c
 +++ b/third_party/picodrive/pico/32x/32x.c
 @@ -1,3 +1,5 @@
@@ -196,7 +196,7 @@ index 52b0f7b..6f1a170 100644
  /*
   * PicoDrive
   * (C) notaz, 2009,2010,2013
-@@ -473,9 +475,306 @@ static void p32x_run_events(unsigned int until)
+@@ -473,9 +475,310 @@ static void p32x_run_events(unsigned int until)
        oldest, event_time_next);
  }
  
@@ -433,6 +433,10 @@ index 52b0f7b..6f1a170 100644
 +
 +  saved = *sh2;
 +  vrde_hud_cycles = 0;
++  // first, as both SH2s do at the start of the command (060044F6, 100 + 92 lines), the 3D's lines 16-207 of the
++  // frame buffer being drawn to colour 0, so that the Mega Drive picture shows where the 3D does not; the lines
++  // above and below keep what the game left there (black with priority in a race)
++  memset((u16 *)sh2->p_dram + 0x2000 + 0x100 * 16, 0, 0x100 * (208 - 16) * 2);
 +  for (n = 0; n < entries; n++) {
 +    u32 entry = 0x0600c800 + 16 * n;
 +    int type = p32x_sh2_read8(entry, sh2) & 0xff;
