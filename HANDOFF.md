@@ -61,11 +61,19 @@ compone las dos capas; el HLE va encima dentro de la vista. Imagen subida a la .
 - Z80: el bucle de espera de órdenes del programa de sonido (`0029`: `ld a,(0FFE)`) salta el tiempo (37 % del Z80).
 - Mega Drive solo con el plano B en carrera y demo (plano A y sprites no se ven: mismas pantallas en 9000 cuadros).
 - `port/Makefile` con `-MMD -MP`: antes, cambiar una cabecera no recompilaba (un cambio de `pico_int.h` no entró).
-Imagen subida a la .251 (MD5 9014b46c…, con contador), sin probar en placa. `vr_live` en `0x8c0f5be0`; las sumas
+Imagen subida a la .251 (MD5 9014b46c…, con contador). `vr_live` en `0x8c0f5be0`; las sumas
 de toda la carrera (`s_core`…`s_video`, entre `r_frames`) dan la media.
 
-**Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
-cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
+**Medida en placa (2026-12-01, 524 cuadros de carrera):** ~44 cuadros/s (el contador 41-51). Por cuadro: emulación
+18,7 ms (incluye el HLE: 3,5 ms por cuadro, 10,6 por escena; antes 14,8), HUD 1,6, subidas 0,4, vídeo 1,9: 22,5 ms.
+La placa va ~1,4 veces más lenta que Flycast en la emulación. Perfil de la placa (`vr_pcprof`, 8192 muestras, leído
+con `pk.py` en segundo plano: tarda ~2 min, y `pi.py` corta a los 60 s): Z80 9,6 %, 68000 9,0 %, FM 7,7 %
+(`chan_render` + envolventes), plano B 15 % (`FinalizeLine555` 5,8, `DrawLayer` + `TileNorm` 7,2, `memset32`),
+`sq_fast_cpy` 5,2 % (subidas de texturas), HLE ~12 % (`hle_polygons`, `draw_model`, `emit`, `build`, `divdi3`).
+Tiempo libre 0,8 %. Faltan ~6 ms por cuadro para 60.
+
+**Pendiente, por orden:** (1) **rendimiento en placa** (ideas por lo medido: el cielo solo en las líneas que se
+ven o a menos resolución, FM a menos muestras, por qué el Z80 sigue en 9,6 %, menos subidas de textura); (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
 ~11 ms en Flycast); idea: el FAME en ensamblador del SH-4 de Gens4All (API distinta: trabajo largo); (3) los menús
 (8-17 cuadros/s, la selección de circuito la peor); (4) mandos: el mapa `wheel` vale para probar, quizá uno propio
 (cámara con X/Y/Z); sonido sin escuchar; (5) la licencia de PokaMilkTea si se publica la imagen.
