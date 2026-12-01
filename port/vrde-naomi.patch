@@ -321,10 +321,10 @@ index 08dc8f6..8d7c23c 100644
  			print_dreq_block();
 diff --git a/third_party/picodrive/cpu/drc/emit_sh4.c b/third_party/picodrive/cpu/drc/emit_sh4.c
 new file mode 100755
-index 0000000..442ed95
+index 0000000..d563c0b
 --- /dev/null
 +++ b/third_party/picodrive/cpu/drc/emit_sh4.c
-@@ -0,0 +1,1554 @@
+@@ -0,0 +1,1574 @@
 +/*
 + * Basic macros to emit SH-4 instructions and some utils, for PicoDrive's SH2 recompiler
 + * (vr32x-naomi: Virtua Racing Deluxe on the NAOMI). Modelled on emit_riscv.c (no flags
@@ -634,6 +634,7 @@ index 0000000..442ed95
 +
 +// ---- flag register emulation (as in emit_riscv.c) ------------------------------------
 +static int emith_cmp_rs, emith_cmp_rt;	// registers used in cmp_r_r/cmp_r_imm
++static u8 *emith_t_is_c;		// code position where the SH-4 T bit holds the emulated C
 +static s32 emith_cmp_imm;		// immediate value used in cmp_r_imm
 +enum { _FHC=1, _FHV=2 } emith_flg_hint;	// C/V flag usage hinted by compiler
 +static int emith_flg_noV;		// V flag known not to be set
@@ -970,11 +971,11 @@ index 0000000..442ed95
 +#define emith_bic_r_imm(r, imm) \
 +	emith_op_imm(0x2009, r, r, ~(u32)(imm))
 +
-+#define emith_tst_r_imm(r, imm) do { \
-+	emith_move_imm(FNZ, (u32)(imm)); \
-+	EMIT(SH_AND(FNZ, r)); \
-+	emith_cmp_rs = emith_cmp_rt = -1; \
-+} while (0)
++// deferred like cmp: EQ/NE become mov #imm / tst (the compiler tests and branches right after; between them
++// it only changes SR's cycle bits, never the tested bits)
++#define TST_MARK	(-3)
++#define emith_tst_r_imm(r, imm) \
++	emith_set_compare_flags(r, TST_MARK, (s32)(imm))
 +
 +#define emith_and_r_r_imm(d, s, imm) \
 +	emith_op_imm(0x2009, d, s, (u32)(imm))
@@ -1365,6 +1366,21 @@ index 0000000..442ed95
 +{
 +	int b = -1;
 +
++	if (emith_cmp_rs >= 0 && emith_cmp_rt == TST_MARK) {
++		int rs = emith_cmp_rs;
++		emith_cmp_rs = emith_cmp_rt = -1;
++		emith_move_imm(AT, emith_cmp_imm);
++		if (cond == DCOND_EQ || cond == DCOND_NE) {
++			EMIT(SH_TST(AT, rs));
++			return cond == DCOND_EQ;
++		}
++		EMIT(SH_AND(AT, rs));	// the other conditions: FNZ = rs & imm
++		emith_mov(FNZ, AT);
++	}
++	// T already holds C (emith_sh2_rcall), nothing emitted since
++	if ((u8 *)tcache_ptr == emith_t_is_c && (cond == DCOND_CS || cond == DCOND_CC))
++		return cond == DCOND_CS;
++
 +	if (emith_cmp_rs >= 0) {
 +		if (emith_cmp_rt == Z0)
 +			b = emith_cmp0_check(emith_cmp_rs, cond);
@@ -1683,7 +1699,11 @@ index 0000000..442ed95
 +	emith_add_r_r_r_lsl_ptr(tab, tab, mask, PTR_SCALE+1); \
 +	emith_read_r_r_offs_ptr(func, tab, 0); \
 +	emith_read_r_r_offs(mask, tab, PTR_SIZE); \
-+	emith_addf_r_r_r_ptr(func, func, func); \
++	/* func *= 2, C = its top bit: shll does both, into T (and FC for later) */ \
++	EMIT(SH_SHLL(func)); \
++	EMIT(SH_MOVT(FC)); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++	emith_t_is_c = (u8 *)tcache_ptr; \
 +} while (0)
 +
 +// NB: assumes a, val are in arg0 and arg1, tab and func are temp

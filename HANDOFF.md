@@ -116,6 +116,20 @@ pinta 2 de cada 5 cuadros); carrera 15,6 ms por cuadro (vídeo 0,5, antes 1,0). 
 vale para los menús (cae en la espera del ritmo): descartar las muestras de `main`. `vr_live` en `0x8c105ee0`.
 Imagen MD5 8b528001…, en la carpeta del usuario, sin subir ni probar en placa.
 
+**Tercera tanda (2026-12-01):** perfilador con su propio reloj (TMU1 a 997 Hz) en las compilaciones con
+`VR_PROF_MENUS`/`VR_PROF_ALL`/`VR_PROF_TMU`: el de vblank engaña (cae en lo que pasa al final del cuadro).
+`VR_PROF_CPUS` apunta además el PC del 68000 y el del Z80 (`cpuprof.py`, en el scratchpad). Lo medido en Flycast:
+- Menús (29,5 ms): código recompilado 30 % (casi la mitad, los ayudantes de acceso a memoria), capa del 32X 9 %,
+  FM 10 %, Mega Drive ~12 %, Z80 5 %, manejadores de memoria del SH-2 ~10 %.
+- Carrera (13,2 ms de núcleo): sonido ~22 % (FM 11,6, Z80 8,1, PSG 2,1), cielo ~17 %, 68000 ~10 %, HLE ~12 %.
+  El Z80 no espera: es el reproductor de muestras del motor (decodifica y escribe cada muestra al DAC del YM2612,
+  con esperas `ld b,4 / djnz`), trabajo de verdad. El 68000 no tiene ningún bucle caliente (lo más, 1 %).
+Recortes: en `emit_sh4.c`, el acarreo de los ayudantes de memoria con `shll` (T) en vez de 7 instrucciones, y
+`tst_r_imm` diferido (`mov #imm / tst` en EQ/NE); en carrera, PicoDrive no pinta las filas de la Mega Drive que tapa
+entera una franja opaca del HUD (`hud_row_opaque`, `md_scan_begin`). Ganancia pequeña (menús 29,7 -> 29,5 ms,
+carrera 13,46 -> 13,23). Lo que queda grande: el cielo con el PowerVR (mosaico del plano B), el 68000 en
+ensamblador, o simplificar el sonido. Imagen MD5 e9c986aa…, en la carpeta del usuario, sin subir ni probar en placa.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).

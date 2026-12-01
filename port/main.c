@@ -51,6 +51,7 @@ struct vr_live {
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
+static volatile int vr_pacing;   /* esperando al ritmo: el perfilador no cuenta esas muestras */
 
 /* perfilador: en cada vblank, el PC y el PR interrumpidos (tools/pcprof.py los cuenta por función) */
 #define PCPROF_N 8192
@@ -63,13 +64,22 @@ int vr_pcprof_race_only = 0;   /* VR_CFLAGS=-DVR_PROF_ALL: todo */
 int vr_pcprof_race_only = 1;   /* solo con los SH-2 parados (carrera y demo) */
 #endif
 
-static void vblank_irq(uint32_t code, void *data)
-{
-	irq_context_t *c = irq_get_context();
+#if defined(VR_PROF_MENUS) || defined(VR_PROF_ALL) || defined(VR_PROF_TMU)
+/* el perfilador con su propio reloj (TMU1, 997 por segundo, desfasado del vídeo): las muestras por vblank caen
+ * siempre en lo que pasa al final del cuadro (la capa del 32X, la espera del ritmo) */
+#define PROF_TMU 1
+#endif
 
-	(void) code;
-	(void) data;
-	if (c && (vr_pcprof_race_only == 0 || (vr_pcprof_race_only == 1) == (vrde_sh2_off != 0))) {
+#ifdef VR_PROF_CPUS
+static unsigned z80_pc_now(void)
+{
+	return Cz80_Get_Reg(&CZ80, CZ80_PC) & 0xffff;
+}
+#endif
+
+static void prof_sample(irq_context_t *c)
+{
+	if (c && !vr_pacing && (vr_pcprof_race_only == 0 || (vr_pcprof_race_only == 1) == (vrde_sh2_off != 0))) {
 		uint32_t k = vr_pcprof.pos++ % PCPROF_N;
 #ifdef VR_PROF_SH2
 		/* VR_CFLAGS=-DVR_PROF_SH2: dónde están los dos SH-2 (maestro, esclavo) en vez del SH-4 */
@@ -79,11 +89,35 @@ static void vblank_irq(uint32_t code, void *data)
 			vr_pcprof.pc[k][0] = cur ? (cur->pc & 0x7FFFFFFF) | (uint32_t) (cur == &ssh2) << 31 : 0xFFFFFFFF;
 			vr_pcprof.pc[k][1] = c->pc;
 		}
+#elif defined(VR_PROF_CPUS)
+		/* VR_CFLAGS=-DVR_PROF_CPUS: el PC del SH-4 y, en la otra columna, el del 68000 (bits 0-23) y el del Z80
+		 * (bits 24-31: su PC >> 8) */
+		vr_pcprof.pc[k][0] = c->pc;
+		vr_pcprof.pc[k][1] = (SekPc & 0xffffff) | (uint32_t) (z80_pc_now() & 0xff) << 24;   /* Z80: su PC & 0xff (su código está en 0000-00FF) */
 #else
 		vr_pcprof.pc[k][0] = c->pc;
 		vr_pcprof.pc[k][1] = c->pr;
 #endif
 	}
+}
+
+#ifdef PROF_TMU
+static void prof_tmu_irq(irq_t code, irq_context_t *context, void *data)
+{
+	(void) code;
+	(void) data;
+	timer_clear(TMU1);
+	prof_sample(context);
+}
+#endif
+
+static void vblank_irq(uint32_t code, void *data)
+{
+	(void) code;
+	(void) data;
+#ifndef PROF_TMU
+	prof_sample(irq_get_context());
+#endif
 	vblank_count++;
 	vr_live.vblanks = vblank_count;
 	thd_schedule(true);
@@ -184,6 +218,7 @@ extern uint8_t vrde_hud_mask[0x20000];
 extern uint8_t vrde_hud_rows[256];
 static uint16_t hud_image[224][320] __attribute__((aligned(32)));
 static uint8_t hud_image_rows[224], hud_dirty[224];
+static uint8_t hud_row_opaque[224];   /* fila de franja entera opaca: la Mega Drive no se ve ahí */
 static int hud_ready, hud_shown;
 extern int vrde_hud_runs;
 
@@ -218,12 +253,15 @@ static void hud_compose(void)
 			if (!borders && !vrde_hud_rows[y])
 				continue;   /* lo que dejó el juego no cambia; el HUD que escribe aquí, sí */
 			unsigned start = dram[y] * 2u;   /* la tabla de líneas, en palabras */
+			int opaque = 1;
 			for (int x = 0; x < 320; x++) {
 				unsigned off = (start + x) & 0x1FFFF;
 				uint16_t w = dram[off >> 1];
 				uint16_t pc = pal[(off & 1) ? (w & 0xFF) : (w >> 8)];
 				hud_image[y][x] = (pc & 0x8000) || vrde_hud_mask[off] ? argb1555(pc) : 0;
+				opaque &= hud_image[y][x] != 0;
 			}
+			hud_row_opaque[y] = opaque;
 			hud_image_rows[y] = 1;
 			hud_dirty[y] = 1;
 			continue;
@@ -443,6 +481,13 @@ static void fps_draw(void)
 }
 #endif
 
+/* PicoDrive no pinta las filas de la Mega Drive que tapa entera una franja opaca del HUD (carrera y demo) */
+static int md_scan_begin(unsigned int num)
+{
+	int y = (int) num - core_visible_top;
+	return y >= 0 && y < 224 && hud_row_opaque[y] && hud_shown;
+}
+
 static void video_frame(const hle_frame_t *frame)
 {
 	sx = 640.0f / 320.0f;
@@ -567,6 +612,11 @@ int main(int argc, char **argv)
 	vr_live.stage = 1;
 	video_init();
 	vblank_handler_add(vblank_irq, NULL);
+#ifdef PROF_TMU
+	irq_set_handler(EXC_TMU1_TUNI1, prof_tmu_irq, NULL);
+	timer_prime(TMU1, 997, 1);
+	timer_start(TMU1);
+#endif
 	vr_live.stage = 2;
 	if (core_init(ROM_PATH, SAMPLE_RATE) != 0) {
 		printf("vr: no se puede cargar %s\n", ROM_PATH);
@@ -594,8 +644,10 @@ int main(int argc, char **argv)
 			int32_t behind = (int32_t)(vb - pace_vbl) - (int32_t)pace_frames;
 			if (behind > 4)
 				pace_vbl += behind - 4;
+			vr_pacing = 1;
 			while ((int32_t)(vblank_count - pace_vbl) < (int32_t)pace_frames)
 				thd_pass();
+			vr_pacing = 0;
 			pace_frames++;
 		}
 		uint16_t buttons = pad_read();
@@ -611,6 +663,7 @@ int main(int argc, char **argv)
 		/* En los menús (SH-2 en marcha), igual: solo cuando el 32X acaba de cambiar de imagen (su FS), o como
 		 * mucho cada 3 cuadros (lo que cambie solo en la Mega Drive llega con ese retraso). El juego muestra
 		 * imágenes nuevas a 20-30 por segundo: así no se pintan dos veces las mismas. */
+		PicoScanBegin = vrde_sh2_off ? md_scan_begin : NULL;
 		if (vrde_sh2_off)
 			PicoIn.skipFrame = !md_render_next;
 		else {
