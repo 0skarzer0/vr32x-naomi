@@ -1,5 +1,5 @@
 diff --git a/src/core.c b/src/core.c
-index 870ee5d..5fd9293 100644
+index 870ee5d..50d62ba 100644
 --- a/src/core.c
 +++ b/src/core.c
 @@ -9,6 +9,8 @@
@@ -32,7 +32,17 @@ index 870ee5d..5fd9293 100644
  #else
  	munmap(memory, size);
  #endif
-@@ -172,6 +181,10 @@ int core_init(const char *rom_path, int sample_rate)
+@@ -148,6 +157,9 @@ static void set_core_options(int sample_rate)
+ 		| POPT_EN_Z80            /* the Z80 sound CPU */
+ 		| POPT_EN_32X            /* the 32X add-on */
+ 		| POPT_EN_PWM            /* 32X sound */
++#ifdef DRC_SH2
++		| POPT_EN_DRC            /* VRDE (NAOMI): the SH2 recompiler (SH-4 back end) */
++#endif
+ 		| POPT_ACC_SPRITES       /* accurate sprite priority */
+ 		| POPT_DIS_32C_BORDER;   /* no black border in 256-pixel-wide modes */
+ 	PicoIn.sndRate = sample_rate;
+@@ -172,6 +184,10 @@ int core_init(const char *rom_path, int sample_rate)
  		return -1;
  	}
  
@@ -309,6 +319,1566 @@ index 08dc8f6..8d7c23c 100644
  
  		if (logging) {
  			print_dreq_block();
+diff --git a/third_party/picodrive/cpu/drc/emit_sh4.c b/third_party/picodrive/cpu/drc/emit_sh4.c
+new file mode 100755
+index 0000000..442ed95
+--- /dev/null
++++ b/third_party/picodrive/cpu/drc/emit_sh4.c
+@@ -0,0 +1,1554 @@
++/*
++ * Basic macros to emit SH-4 instructions and some utils, for PicoDrive's SH2 recompiler
++ * (vr32x-naomi: Virtua Racing Deluxe on the NAOMI). Modelled on emit_riscv.c (no flags
++ * register, compares into a single T bit).
++ *
++ * This work is licensed under the terms of MAME license.
++ * See COPYING file in the top-level directory.
++ *
++ * SH-4 (little endian), GCC SH ABI: params r4-r7, return r0, temp r0-r7, saved r8-r14,
++ * r15 = sp, PR = return address. Instructions are 16 bit, two operands. Constants that do
++ * not fit in mov #imm8 come from a literal pool (mov.l @(disp,pc): up to 1020 bytes ahead).
++ * Far jumps are mov.l lit,AT / jmp @AT / nop with the literal inline (always 12 bytes).
++ */
++#include <stdint.h>
++#include <stddef.h>
++
++#define HOST_REGS	16
++
++#define RET_REG		0
++#define PARAM_REGS	{ 4, 5, 6, 7 }
++#define	PRESERVED_REGS	{ 8, 9, 10, 12, 13, 14 }
++#define	TEMPORARY_REGS	{ 0 } // just RET_REG (the params are temporaries too)
++
++#define CONTEXT_REG	14
++#define STATIC_SH2_REGS	{ SHR_SR,13 , SHR_R(0),12 }
++
++#define SP		15
++// internally used by the code emitter (never given to the register cache):
++#define AT		1  // intermediate results, addresses, constants
++#define FNZ		2  // emulated flags: N (bit 31), Z (all bits)
++#define FC		3  // emulated flags: C (bit 0), others 0
++#define FV		11 // emulated flags: Nt^Ns (bit 31), others x
++#define Z0		(-2) // "the zero register" (there is none): compare with 0
++
++// unified conditions; virtual, not corresponding to anything real on SH-4
++#define DCOND_EQ 0x0
++#define DCOND_NE 0x1
++#define DCOND_HS 0x2
++#define DCOND_LO 0x3
++#define DCOND_MI 0x4
++#define DCOND_PL 0x5
++#define DCOND_VS 0x6
++#define DCOND_VC 0x7
++#define DCOND_HI 0x8
++#define DCOND_LS 0x9
++#define DCOND_GE 0xa
++#define DCOND_LT 0xb
++#define DCOND_GT 0xc
++#define DCOND_LE 0xd
++
++#define DCOND_CS DCOND_LO
++#define DCOND_CC DCOND_HS
++
++// instruction encodings (n = destination, m = source)
++#define SH_NM(op, n, m)		((u16)((op) | ((n) << 8) | ((m) << 4)))
++#define SH_N(op, n)		((u16)((op) | ((n) << 8)))
++#define SH_NI(op, n, i)		((u16)((op) | ((n) << 8) | ((i) & 0xff)))
++
++#define SH_MOV(n, m)		SH_NM(0x6003, n, m)
++#define SH_MOVI(n, i)		SH_NI(0xe000, n, i)
++#define SH_MOVL_PC(n, d)	SH_NI(0xd000, n, d)	// n = @(d*4 + (pc&~3) + 4)
++#define SH_ADD(n, m)		SH_NM(0x300c, n, m)
++#define SH_ADDI(n, i)		SH_NI(0x7000, n, i)
++#define SH_ADDC(n, m)		SH_NM(0x300e, n, m)
++#define SH_SUB(n, m)		SH_NM(0x3008, n, m)	// n -= m
++#define SH_SUBC(n, m)		SH_NM(0x300a, n, m)
++#define SH_NEG(n, m)		SH_NM(0x600b, n, m)
++#define SH_NEGC(n, m)		SH_NM(0x600a, n, m)	// n = 0 - m - T
++#define SH_AND(n, m)		SH_NM(0x2009, n, m)
++#define SH_OR(n, m)		SH_NM(0x200b, n, m)
++#define SH_XOR(n, m)		SH_NM(0x200a, n, m)
++#define SH_NOT(n, m)		SH_NM(0x6007, n, m)
++#define SH_TST(n, m)		SH_NM(0x2008, n, m)	// T = (n & m) == 0
++#define SH_CMPEQ(n, m)		SH_NM(0x3000, n, m)	// T = n == m
++#define SH_CMPHS(n, m)		SH_NM(0x3002, n, m)	// T = n >= m (unsigned)
++#define SH_CMPGE(n, m)		SH_NM(0x3003, n, m)	// T = n >= m (signed)
++#define SH_CMPHI(n, m)		SH_NM(0x3006, n, m)	// T = n >  m (unsigned)
++#define SH_CMPGT(n, m)		SH_NM(0x3007, n, m)	// T = n >  m (signed)
++#define SH_CMPPZ(n)		SH_N(0x4011, n)		// T = n >= 0
++#define SH_CMPPL(n)		SH_N(0x4015, n)		// T = n >  0
++#define SH_MOVT(n)		SH_N(0x0029, n)
++#define SH_SETT			((u16)0x0018)
++#define SH_CLRT			((u16)0x0008)
++#define SH_SHLL(n)		SH_N(0x4000, n)
++#define SH_SHLR(n)		SH_N(0x4001, n)
++#define SH_SHAR(n)		SH_N(0x4021, n)
++#define SH_SHLL2(n)		SH_N(0x4008, n)
++#define SH_SHLR2(n)		SH_N(0x4009, n)
++#define SH_SHLL8(n)		SH_N(0x4018, n)
++#define SH_SHLR8(n)		SH_N(0x4019, n)
++#define SH_SHLL16(n)		SH_N(0x4028, n)
++#define SH_SHLR16(n)		SH_N(0x4029, n)
++#define SH_SHLD(n, m)		SH_NM(0x400d, n, m)	// n <<= m (m < 0: >>> -m)
++#define SH_SHAD(n, m)		SH_NM(0x400c, n, m)	// n <<= m (m < 0: >> -m)
++#define SH_ROTL(n)		SH_N(0x4004, n)
++#define SH_ROTR(n)		SH_N(0x4005, n)
++#define SH_EXTUB(n, m)		SH_NM(0x600c, n, m)
++#define SH_EXTUW(n, m)		SH_NM(0x600d, n, m)
++#define SH_EXTSB(n, m)		SH_NM(0x600e, n, m)
++#define SH_EXTSW(n, m)		SH_NM(0x600f, n, m)
++#define SH_MULL(n, m)		SH_NM(0x0007, n, m)	// macl = n * m
++#define SH_DMULS(n, m)		SH_NM(0x300d, n, m)	// mach:macl = n * m (signed)
++#define SH_DMULU(n, m)		SH_NM(0x3005, n, m)	// mach:macl = n * m (unsigned)
++#define SH_STS_MACL(n)		SH_N(0x001a, n)
++#define SH_STS_MACH(n)		SH_N(0x000a, n)
++#define SH_STS_PR(n)		SH_N(0x002a, n)
++#define SH_MOVB_L(n, m)		SH_NM(0x6000, n, m)	// n = (s8)@m
++#define SH_MOVW_L(n, m)		SH_NM(0x6001, n, m)	// n = (s16)@m
++#define SH_MOVL_L(n, m)		SH_NM(0x6002, n, m)	// n = @m
++#define SH_MOVL_LD(n, m, d)	((u16)(0x5000 | ((n) << 8) | ((m) << 4) | ((d) & 15))) // n = @(d*4,m)
++#define SH_MOVB_S(n, m)		SH_NM(0x2000, n, m)	// @n = m
++#define SH_MOVW_S(n, m)		SH_NM(0x2001, n, m)
++#define SH_MOVL_S(n, m)		SH_NM(0x2002, n, m)
++#define SH_MOVL_SD(n, m, d)	((u16)(0x1000 | ((n) << 8) | ((m) << 4) | ((d) & 15))) // @(d*4,n) = m
++#define SH_PUSH(m)		SH_NM(0x2006, SP, m)	// mov.l m,@-r15
++#define SH_POP(n)		SH_NM(0x6006, n, SP)	// mov.l @r15+,n
++#define SH_PUSH_PR		SH_N(0x4022, SP)	// sts.l pr,@-r15
++#define SH_POP_PR		SH_N(0x4026, SP)	// lds.l @r15+,pr
++#define SH_BRA(d)		((u16)(0xa000 | ((d) & 0xfff)))	// pc + 4 + d*2, delay slot
++#define SH_BT(d)		((u16)(0x8900 | ((d) & 0xff)))	// pc + 4 + d*2, no delay slot
++#define SH_BF(d)		((u16)(0x8b00 | ((d) & 0xff)))
++#define SH_JMP(m)		SH_N(0x402b, m)
++#define SH_JSR(m)		SH_N(0x400b, m)
++#define SH_RTS			((u16)0x000b)
++#define SH_NOP			((u16)0x0009)
++
++#define PTR_SCALE	2
++#define PTR_SIZE	(1<<PTR_SCALE)
++
++// XXX: tcache_ptr type for SVP and SH2 compilers differs..
++#define EMIT_PTR(ptr, x) \
++	do { \
++		*(u16 *)(ptr) = x; \
++		ptr = (void *)((u8 *)(ptr) + sizeof(u16)); \
++	} while (0)
++
++#define EMIT(op) \
++	do { \
++		EMIT_PTR(tcache_ptr, op); \
++		COUNT_OP; \
++	} while (0)
++
++static void emith_fatal(const char *what)
++{
++	elprintf(EL_STATUS|EL_ANOMALY, "emit_sh4: %s", what);
++	printf("emit_sh4: %s\n", what);
++	exit(1);
++}
++
++// ---- literal pool -------------------------------------------------------------------
++#define MAX_HOST_LITERALS	64
++static u32 literal_pool[MAX_HOST_LITERALS];
++static u16 *literal_insn[MAX_HOST_LITERALS];	// mov.l @(disp,pc) insns, disp = pool index
++static int literal_pindex, literal_iindex;
++
++static int emith_pool_literal(u32 imm)
++{
++	int idx = literal_pindex - 16; // look behind
++	for (idx = (idx < 0 ? 0 : idx); idx < literal_pindex; idx++)
++		if (imm == literal_pool[idx])
++			return idx;
++	if (literal_pindex >= MAX_HOST_LITERALS)
++		emith_fatal("literal pool full");
++	literal_pool[literal_pindex] = imm;
++	return literal_pindex++;
++}
++
++static void emith_pool_commit(int jumpover)
++{
++	int i, sz = literal_pindex * 4;
++	u8 *start = (u8 *)tcache_ptr, *pool;
++
++	if (literal_iindex == 0) {
++		literal_pindex = 0;
++		return;
++	}
++	pool = start + (jumpover ? 4 : 0);   // after bra/nop
++	pool += ((uintptr_t)pool & 2);       // 4 aligned
++	if (jumpover) {
++		u16 *p = (u16 *)start;
++		int d = ((pool + sz) - (start + 4)) / 2;
++		p[0] = SH_BRA(d);
++		p[1] = SH_NOP;
++	}
++	if ((uintptr_t)pool & 2)
++		emith_fatal("pool alignment");
++	if (pool + sz - (u8 *)literal_insn[0] > 1000)
++		emith_fatal("pool out of range");
++	if (pool > start + (jumpover ? 4 : 0))
++		*(u16 *)(pool - 2) = SH_NOP;  // alignment filler
++	memcpy(pool, literal_pool, sz);
++	for (i = 0; i < literal_iindex; i++) {
++		u16 *insn = literal_insn[i];
++		int idx = *insn & 0xff;
++		uintptr_t base = ((uintptr_t)insn & ~3) + 4;
++		int d = ((uintptr_t)pool + idx * 4 - base) / 4;
++		*insn = (*insn & 0xff00) | d;
++	}
++	for (i = 0; i < sz / 2; i++)
++		COUNT_OP;
++	tcache_ptr = (void *)(pool + sz);
++	literal_pindex = literal_iindex = 0;
++}
++
++static void emith_pool_check(void)
++{
++	// the compiler calls this between SH2 insns: commit well before the 1020 byte limit
++	if (literal_iindex && ((u8 *)tcache_ptr - (u8 *)literal_insn[0] > 0x200 ||
++	    literal_pindex > MAX_HOST_LITERALS - 16 || literal_iindex > MAX_HOST_LITERALS - 8))
++		emith_pool_commit(1);
++}
++
++static void emith_move_imm(int r, u32 imm)
++{
++	if ((s32)imm >= -128 && (s32)imm <= 127) {
++		EMIT(SH_MOVI(r, imm));
++		return;
++	}
++	if (literal_iindex && (u8 *)tcache_ptr - (u8 *)literal_insn[0] > 0x3a0)
++		emith_fatal("literal too far (no pool check)");
++	if (literal_iindex >= MAX_HOST_LITERALS)
++		emith_fatal("literal insns full");
++	literal_insn[literal_iindex++] = (u16 *)tcache_ptr;
++	EMIT(SH_MOVL_PC(r, emith_pool_literal(imm)));   // disp fixed at commit
++}
++
++#define emith_move_r_ptr_imm(r, imm) \
++	emith_move_imm(r, (u32)(uintptr_t)(imm))
++#define emith_move_r_imm(r, imm) \
++	emith_move_imm(r, (u32)(imm))
++
++#define emith_move_r_imm_s8_patchable(r, imm) \
++	EMIT(SH_MOVI(r, (s8)(imm)))
++#define emith_move_r_imm_s8_patch(ptr, imm) do { \
++	u16 *ptr_ = (u16 *)(ptr); \
++	*ptr_ = (*ptr_ & 0xff00) | (u8)(s8)(imm); \
++} while (0)
++
++// ---- helpers ------------------------------------------------------------------------
++
++static void emith_mov(int d, int s)
++{
++	if (d != s)
++		EMIT(SH_MOV(d, s));
++}
++
++// d = s1 OP s2 for a 2-operand op (n OP= m)
++static void emith_op3(u16 opc, int comm, int d, int s1, int s2)
++{
++	if (d == s1) {
++		EMIT(SH_NM(opc, d, s2));
++	} else if (d == s2) {
++		if (comm) {
++			EMIT(SH_NM(opc, d, s1));
++		} else if (opc == 0x3008) {	// d = s1 - d: d = -d + s1
++			EMIT(SH_NEG(d, d));
++			EMIT(SH_ADD(d, s1));
++		} else
++			emith_fatal("op3 operands");
++	} else {
++		EMIT(SH_MOV(d, s1));
++		EMIT(SH_NM(opc, d, s2));
++	}
++}
++
++// shifts by an immediate. kind: 0 lsl, 1 lsr, 2 asr
++static void emith_shift(int kind, int d, int s, int n)
++{
++	n &= 31;
++	emith_mov(d, s);
++	if (n == 0)
++		return;
++	if (kind == 2) {
++		if (n == 1) { EMIT(SH_SHAR(d)); return; }
++		if (n == 2) { EMIT(SH_SHAR(d)); EMIT(SH_SHAR(d)); return; }
++		if (d == AT) { while (n--) EMIT(SH_SHAR(d)); return; }
++		EMIT(SH_MOVI(AT, -n));
++		EMIT(SH_SHAD(d, AT));
++		return;
++	}
++	// logical: count the fixed shifts it takes
++	{
++		int k = n, cnt = 0;
++		while (k >= 16) k -= 16, cnt++;
++		while (k >= 8) k -= 8, cnt++;
++		while (k >= 2) k -= 2, cnt++;
++		cnt += k;
++		if (cnt > 2 && d != AT) {
++			EMIT(SH_MOVI(AT, kind == 0 ? n : -n));
++			EMIT(SH_SHLD(d, AT));
++			return;
++		}
++		k = n;
++		while (k >= 16) { EMIT(kind == 0 ? SH_SHLL16(d) : SH_SHLR16(d)); k -= 16; }
++		while (k >= 8)  { EMIT(kind == 0 ? SH_SHLL8(d)  : SH_SHLR8(d));  k -= 8; }
++		while (k >= 2)  { EMIT(kind == 0 ? SH_SHLL2(d)  : SH_SHLR2(d));  k -= 2; }
++		while (k >= 1)  { EMIT(kind == 0 ? SH_SHLL(d)   : SH_SHLR(d));   k -= 1; }
++	}
++}
++
++// d = (a < b), unsigned
++static void emith_sltu(int d, int a, int b)
++{
++	EMIT(SH_CMPHI(b, a));	// T = b > a
++	EMIT(SH_MOVT(d));
++}
++
++// ---- flag register emulation (as in emit_riscv.c) ------------------------------------
++static int emith_cmp_rs, emith_cmp_rt;	// registers used in cmp_r_r/cmp_r_imm
++static s32 emith_cmp_imm;		// immediate value used in cmp_r_imm
++enum { _FHC=1, _FHV=2 } emith_flg_hint;	// C/V flag usage hinted by compiler
++static int emith_flg_noV;		// V flag known not to be set
++
++#define EMITH_HINT_COND(cond) do { \
++	/* only need to check cond>>1 since the lowest bit inverts the cond */ \
++	unsigned _mv = BITMASK3(DCOND_VS>>1,DCOND_GE>>1,DCOND_GT>>1); \
++	unsigned _mc = _mv | BITMASK2(DCOND_HS>>1,DCOND_HI>>1); \
++	emith_flg_hint  = (_mv & BITMASK1(cond >> 1) ? _FHV : 0); \
++	emith_flg_hint |= (_mc & BITMASK1(cond >> 1) ? _FHC : 0); \
++} while (0)
++
++// the result is in FNZ; rt is a register, Z0, or -1 for imm
++static void emith_set_arith_flags(int rd, int rs, int rt, s32 imm, int sub)
++{
++	if (emith_flg_hint & _FHC) {
++		if (sub)			// C = sub:rs<res, add:res<rs
++			emith_sltu(FC, rs, FNZ);
++		else	emith_sltu(FC, FNZ, rs);
++	}
++
++	if (emith_flg_hint & _FHV) {
++		emith_flg_noV = 0;
++		if (rt >= 0) {			// Nt^Ns in FV, bit 31
++			if (rt == FV) {
++				EMIT(SH_XOR(FV, rs));
++			} else {
++				emith_mov(FV, rs);
++				EMIT(SH_XOR(FV, rt));
++			}
++		} else if (rt == Z0 || imm == 0)
++			emith_flg_noV = 1;	// imm #0 can't overflow
++		else if ((imm < 0) == !sub)
++			EMIT(SH_NOT(FV, rs));
++		else if ((imm > 0) == !sub)
++			emith_mov(FV, rs);
++	}
++	// full V = Nd^Nt^Ns^C calculation is deferred until really needed
++
++	if (rd >= 0 && rd != FNZ)
++		EMIT(SH_MOV(rd, FNZ));	// N,Z via result value in FNZ
++	emith_cmp_rs = emith_cmp_rt = -1;
++}
++
++static void emith_set_compare_flags(int rs, int rt, s32 imm)
++{
++	emith_cmp_rt = rt;
++	emith_cmp_rs = rs;
++	emith_cmp_imm = imm;
++}
++
++// ---- data processing, register ------------------------------------------------------
++#define emith_move_r_r_ptr(d, s) \
++	emith_mov(d, s)
++#define emith_move_r_r(d, s) \
++	emith_mov(d, s)
++
++#define emith_mvn_r_r(d, s) \
++	EMIT(SH_NOT(d, s))
++
++// AT = s2 shifted, then d = s1 OP AT
++#define emith_shifted_op(opc, comm, d, s1, s2, kind, simm) do { \
++	if (simm) { \
++		emith_shift(kind, AT, s2, simm); \
++		emith_op3(opc, comm, d, s1, AT); \
++	} else	emith_op3(opc, comm, d, s1, s2); \
++} while (0)
++
++#define emith_add_r_r_r_lsl_ptr(d, s1, s2, simm) \
++	emith_shifted_op(0x300c, 1, d, s1, s2, 0, simm)
++#define emith_add_r_r_r_lsl(d, s1, s2, simm) \
++	emith_add_r_r_r_lsl_ptr(d, s1, s2, simm)
++#define emith_add_r_r_r_lsr(d, s1, s2, simm) \
++	emith_shifted_op(0x300c, 1, d, s1, s2, 1, simm)
++
++#define emith_addf_r_r_r_lsl_ptr(d, s1, s2, simm) do { \
++	if (simm) { \
++		emith_shift(0, AT, s2, simm); \
++		emith_op3(0x300c, 1, FNZ, s1, AT); \
++		emith_set_arith_flags(d, s1, AT, 0, 0); \
++	} else { \
++		emith_op3(0x300c, 1, FNZ, s1, s2); \
++		emith_set_arith_flags(d, s1, s2, 0, 0); \
++	} \
++} while (0)
++#define emith_addf_r_r_r_lsl(d, s1, s2, simm) \
++	emith_addf_r_r_r_lsl_ptr(d, s1, s2, simm)
++#define emith_addf_r_r_r_lsr(d, s1, s2, simm) do { \
++	if (simm) { \
++		emith_shift(1, AT, s2, simm); \
++		emith_op3(0x300c, 1, FNZ, s1, AT); \
++		emith_set_arith_flags(d, s1, AT, 0, 0); \
++	} else { \
++		emith_op3(0x300c, 1, FNZ, s1, s2); \
++		emith_set_arith_flags(d, s1, s2, 0, 0); \
++	} \
++} while (0)
++
++#define emith_sub_r_r_r_lsl(d, s1, s2, simm) \
++	emith_shifted_op(0x3008, 0, d, s1, s2, 0, simm)
++
++#define emith_subf_r_r_r_lsl(d, s1, s2, simm) do { \
++	if (simm) { \
++		emith_shift(0, AT, s2, simm); \
++		emith_op3(0x3008, 0, FNZ, s1, AT); \
++		emith_set_arith_flags(d, s1, AT, 0, 1); \
++	} else { \
++		emith_op3(0x3008, 0, FNZ, s1, s2); \
++		emith_set_arith_flags(d, s1, s2, 0, 1); \
++	} \
++} while (0)
++
++#define emith_or_r_r_r_lsl(d, s1, s2, simm) \
++	emith_shifted_op(0x200b, 1, d, s1, s2, 0, simm)
++#define emith_or_r_r_r_lsr(d, s1, s2, simm) \
++	emith_shifted_op(0x200b, 1, d, s1, s2, 1, simm)
++#define emith_eor_r_r_r_lsl(d, s1, s2, simm) \
++	emith_shifted_op(0x200a, 1, d, s1, s2, 0, simm)
++#define emith_eor_r_r_r_lsr(d, s1, s2, simm) \
++	emith_shifted_op(0x200a, 1, d, s1, s2, 1, simm)
++#define emith_and_r_r_r_lsl(d, s1, s2, simm) \
++	emith_shifted_op(0x2009, 1, d, s1, s2, 0, simm)
++
++#define emith_or_r_r_lsl(d, s, lslimm) \
++	emith_or_r_r_r_lsl(d, d, s, lslimm)
++#define emith_or_r_r_lsr(d, s, lsrimm) \
++	emith_or_r_r_r_lsr(d, d, s, lsrimm)
++#define emith_eor_r_r_lsl(d, s, lslimm) \
++	emith_eor_r_r_r_lsl(d, d, s, lslimm)
++#define emith_eor_r_r_lsr(d, s, lsrimm) \
++	emith_eor_r_r_r_lsr(d, d, s, lsrimm)
++
++#define emith_add_r_r_r_ptr(d, s1, s2) \
++	emith_add_r_r_r_lsl_ptr(d, s1, s2, 0)
++#define emith_add_r_r_r(d, s1, s2) \
++	emith_add_r_r_r_lsl(d, s1, s2, 0)
++#define emith_addf_r_r_r_ptr(d, s1, s2) \
++	emith_addf_r_r_r_lsl_ptr(d, s1, s2, 0)
++#define emith_addf_r_r_r(d, s1, s2) \
++	emith_addf_r_r_r_ptr(d, s1, s2)
++#define emith_sub_r_r_r(d, s1, s2) \
++	emith_sub_r_r_r_lsl(d, s1, s2, 0)
++#define emith_subf_r_r_r(d, s1, s2) \
++	emith_subf_r_r_r_lsl(d, s1, s2, 0)
++#define emith_or_r_r_r(d, s1, s2) \
++	emith_or_r_r_r_lsl(d, s1, s2, 0)
++#define emith_eor_r_r_r(d, s1, s2) \
++	emith_eor_r_r_r_lsl(d, s1, s2, 0)
++#define emith_and_r_r_r(d, s1, s2) \
++	emith_and_r_r_r_lsl(d, s1, s2, 0)
++
++#define emith_add_r_r_ptr(d, s) \
++	emith_add_r_r_r_lsl_ptr(d, d, s, 0)
++#define emith_add_r_r(d, s) \
++	emith_add_r_r_r(d, d, s)
++#define emith_sub_r_r(d, s) \
++	emith_sub_r_r_r(d, d, s)
++
++#define emith_neg_r_r(d, s) \
++	EMIT(SH_NEG(d, s))
++
++// with carry (FC, bit 0)
++#define emith_adc_r_r_r(d, s1, s2) do { \
++	emith_add_r_r_r(AT, s2, FC); \
++	emith_add_r_r_r(d, s1, AT); \
++} while (0)
++
++#define emith_sbc_r_r_r(d, s1, s2) do { \
++	emith_add_r_r_r(AT, s2, FC); \
++	emith_sub_r_r_r(d, s1, AT); \
++} while (0)
++
++#define emith_adc_r_r(d, s) \
++	emith_adc_r_r_r(d, d, s)
++
++#define emith_negc_r_r(d, s) do { \
++	emith_add_r_r_r(AT, s, FC); \
++	EMIT(SH_NEG(d, AT)); \
++} while (0)
++
++// NB: the incoming carry Cin can cause Cout if s2+Cin=0 (or s1+Cin=0 FWIW)
++// moreover, if s2+Cin=0 caused Cout, s1+s2+Cin=s1+0 can't cause another Cout
++#define emith_adcf_r_r_r(d, s1, s2) do { \
++	emith_add_r_r_r(FNZ, s2, FC); \
++	emith_sltu(AT, FNZ, FC); \
++	emith_add_r_r_r(FNZ, s1, FNZ); \
++	emith_set_arith_flags(d, s1, s2, 0, 0); \
++	emith_or_r_r(FC, AT); \
++} while (0)
++
++#define emith_sbcf_r_r_r(d, s1, s2) do { \
++	emith_add_r_r_r(FNZ, s2, FC); \
++	emith_sltu(AT, FNZ, FC); \
++	emith_sub_r_r_r(FNZ, s1, FNZ); \
++	emith_set_arith_flags(d, s1, s2, 0, 1); \
++	emith_or_r_r(FC, AT); \
++} while (0)
++
++#define emith_and_r_r(d, s) \
++	emith_and_r_r_r(d, d, s)
++#define emith_or_r_r(d, s) \
++	emith_or_r_r_r(d, d, s)
++#define emith_eor_r_r(d, s) \
++	emith_eor_r_r_r(d, d, s)
++
++#define emith_tst_r_r_ptr(d, s) do { \
++	if (d != s) { \
++		emith_and_r_r_r(FNZ, d, s); \
++		emith_cmp_rs = emith_cmp_rt = -1; \
++	} else	emith_cmp_rs = s, emith_cmp_rt = Z0; \
++} while (0)
++#define emith_tst_r_r(d, s) \
++	emith_tst_r_r_ptr(d, s)
++
++#define emith_teq_r_r(d, s) do { \
++	if ((s) == Z0) emith_mov(FNZ, d); \
++	else emith_eor_r_r_r(FNZ, d, s); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_cmp_r_r(d, s) \
++	emith_set_compare_flags(d, s, 0)
++
++#define emith_addf_r_r(d, s) \
++	emith_addf_r_r_r(d, d, s)
++#define emith_subf_r_r(d, s) \
++	emith_subf_r_r_r(d, d, s)
++#define emith_adcf_r_r(d, s) \
++	emith_adcf_r_r_r(d, d, s)
++#define emith_sbcf_r_r(d, s) \
++	emith_sbcf_r_r_r(d, d, s)
++
++// negcf: d = 0 - s - C, with flags
++#define emith_negcf_r_r(d, s) do { \
++	EMIT(SH_MOVI(FNZ, 0)); \
++	emith_sbcf_r_r_r(d, FNZ, s); \
++} while (0)
++
++// ---- arithmetic/logical, immediate -------------------------------------------------
++
++// d = s OP imm (opc: 2-operand reg op)
++static void emith_op_imm(u16 opc, int d, int s, u32 imm)
++{
++	if (opc == 0x300c && (s32)imm >= -128 && (s32)imm <= 127) {	// add #imm
++		emith_mov(d, s);
++		if (imm)
++			EMIT(SH_ADDI(d, imm));
++		return;
++	}
++	if (opc == 0x2009) {	// and
++		if (imm == 0xff)   { EMIT(SH_EXTUB(d, s)); return; }
++		if (imm == 0xffff) { EMIT(SH_EXTUW(d, s)); return; }
++		if (imm == 0xffffffff) { emith_mov(d, s); return; }
++	} else if ((opc == 0x200b || opc == 0x200a) && imm == 0) {	// or, xor
++		emith_mov(d, s);
++		return;
++	}
++	// add, and, or, xor are commutative: d = imm, then d OP= s, where possible without AT
++	if (d != s) {
++		emith_move_imm(d, imm);
++		EMIT(SH_NM(opc, d, s));
++	} else if (d != AT) {
++		emith_move_imm(AT, imm);
++		EMIT(SH_NM(opc, d, AT));
++	} else {
++		// AT OP= imm: the constant in FV (only V info, never live across this)
++		emith_move_imm(FV, imm);
++		EMIT(SH_NM(opc, AT, FV));
++	}
++}
++
++#define emith_add_r_imm(r, imm) \
++	emith_add_r_r_imm(r, r, imm)
++#define emith_addf_r_imm(r, imm) \
++	emith_addf_r_r_imm(r, r, imm)
++#define emith_sub_r_imm(r, imm) \
++	emith_sub_r_r_imm(r, r, imm)
++#define emith_subf_r_imm(r, imm) \
++	emith_subf_r_r_imm(r, r, imm)
++#define emith_adc_r_imm(r, imm) \
++	emith_adc_r_r_imm(r, r, imm);
++#define emith_adcf_r_imm(r, imm) \
++	emith_adcf_r_r_imm(r, r, imm)
++
++#define emith_cmp_r_imm(r, imm) \
++	emith_set_compare_flags(r, -1, imm)
++
++#define emith_add_r_r_ptr_imm(d, s, imm) \
++	emith_op_imm(0x300c, d, s, (u32)(imm))
++#define emith_add_r_r_imm(d, s, imm) \
++	emith_op_imm(0x300c, d, s, (u32)(imm))
++
++#define emith_addf_r_r_imm(d, s, imm) do { \
++	emith_add_r_r_imm(FNZ, s, imm); \
++	emith_set_arith_flags(d, s, -1, imm, 0); \
++} while (0)
++
++#define emith_adc_r_r_imm(d, s, imm) do { \
++	emith_add_r_r_r(AT, s, FC); \
++	emith_add_r_r_imm(d, AT, imm); \
++} while (0)
++
++#define emith_adcf_r_r_imm(d, s, imm) do { \
++	if ((imm) == 0) { \
++		emith_add_r_r_r(FNZ, s, FC); \
++		emith_set_arith_flags(d, s, -1, 1, 0); \
++	} else { \
++		emith_add_r_r_r(FNZ, s, FC); \
++		emith_sltu(AT, FNZ, FC); \
++		emith_move_imm(FV, imm); /* FV is set again by the flags */ \
++		EMIT(SH_ADD(FNZ, FV)); \
++		emith_set_arith_flags(d, s, -1, imm, 0); \
++		emith_or_r_r(FC, AT); \
++	} \
++} while (0)
++
++#define emith_sub_r_r_imm(d, s, imm) \
++	emith_add_r_r_imm(d, s, -(s32)(imm))
++
++#define emith_subf_r_r_imm(d, s, imm) do { \
++	emith_sub_r_r_imm(FNZ, s, imm); \
++	emith_set_arith_flags(d, s, -1, imm, 1); \
++} while (0)
++
++// logical, immediate
++#define emith_and_r_imm(r, imm) \
++	emith_op_imm(0x2009, r, r, (u32)(imm))
++#define emith_or_r_imm(r, imm) \
++	emith_op_imm(0x200b, r, r, (u32)(imm))
++#define emith_eor_r_imm_ptr(r, imm) \
++	emith_op_imm(0x200a, r, r, (u32)(imm))
++#define emith_eor_r_imm(r, imm) \
++	emith_eor_r_imm_ptr(r, imm)
++#define emith_bic_r_imm(r, imm) \
++	emith_op_imm(0x2009, r, r, ~(u32)(imm))
++
++#define emith_tst_r_imm(r, imm) do { \
++	emith_move_imm(FNZ, (u32)(imm)); \
++	EMIT(SH_AND(FNZ, r)); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_and_r_r_imm(d, s, imm) \
++	emith_op_imm(0x2009, d, s, (u32)(imm))
++#define emith_or_r_r_imm(d, s, imm) \
++	emith_op_imm(0x200b, d, s, (u32)(imm))
++#define emith_eor_r_r_imm(d, s, imm) \
++	emith_op_imm(0x200a, d, s, (u32)(imm))
++
++// ---- shifts ------------------------------------------------------------------------
++#define emith_lsl(d, s, cnt) \
++	emith_shift(0, d, s, cnt)
++#define emith_lsr(d, s, cnt) \
++	emith_shift(1, d, s, cnt)
++#define emith_asr(d, s, cnt) \
++	emith_shift(2, d, s, cnt)
++
++static void emith_rot(int d, int s, int cnt)	// rotate left by cnt
++{
++	cnt &= 31;
++	emith_mov(d, s);
++	if (cnt == 0)
++		return;
++	if (cnt <= 4) {
++		while (cnt--) EMIT(SH_ROTL(d));
++	} else if (cnt >= 28) {
++		cnt = 32 - cnt;
++		while (cnt--) EMIT(SH_ROTR(d));
++	} else if (cnt == 16) {
++		EMIT(SH_NM(0x6009, d, d));	// swap.w
++	} else {
++		// AT = d >>> (32-cnt) and d <<= cnt, both with the fixed shifts (AT is busy)
++		int k;
++		if (d == AT)
++			emith_fatal("rot temp");
++		EMIT(SH_MOV(AT, d));
++		for (k = 32 - cnt; k >= 16; k -= 16) EMIT(SH_SHLR16(AT));
++		for (; k >= 8; k -= 8) EMIT(SH_SHLR8(AT));
++		for (; k >= 2; k -= 2) EMIT(SH_SHLR2(AT));
++		for (; k >= 1; k -= 1) EMIT(SH_SHLR(AT));
++		for (k = cnt; k >= 16; k -= 16) EMIT(SH_SHLL16(d));
++		for (; k >= 8; k -= 8) EMIT(SH_SHLL8(d));
++		for (; k >= 2; k -= 2) EMIT(SH_SHLL2(d));
++		for (; k >= 1; k -= 1) EMIT(SH_SHLL(d));
++		EMIT(SH_OR(d, AT));
++	}
++}
++
++#define emith_ror(d, s, cnt) \
++	emith_rot(d, s, 32 - ((cnt) & 31))
++#define emith_rol(d, s, cnt) \
++	emith_rot(d, s, cnt)
++
++// through the SH-4's own T: T = C, then rotcr/rotcl
++#define emith_rorc(d) do { \
++	EMIT(SH_MOV(AT, FC)); \
++	EMIT(SH_SHLR(AT)); \
++	EMIT(SH_N(0x4025, d)); /* rotcr */ \
++} while (0)
++
++#define emith_rolc(d) do { \
++	EMIT(SH_MOV(AT, FC)); \
++	EMIT(SH_SHLR(AT)); \
++	EMIT(SH_N(0x4024, d)); /* rotcl */ \
++} while (0)
++
++// NB: all flag setting shifts make V undefined
++#define emith_lslf(d, s, cnt) do { \
++	int _s = s; \
++	if ((cnt) > 1) { \
++		emith_lsl(d, s, cnt-1); \
++		_s = d; \
++	} \
++	if ((cnt) > 0) { \
++		emith_lsr(FC, _s, 31); \
++		emith_lsl(d, _s, 1); \
++	} \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_lsrf(d, s, cnt) do { \
++	int _s = s; \
++	if ((cnt) > 1) { \
++		emith_lsr(d, s, cnt-1); \
++		_s = d; \
++	} \
++	if ((cnt) > 0) { \
++		emith_mov(FC, _s); \
++		EMIT(SH_MOVI(AT, 1)); \
++		EMIT(SH_AND(FC, AT)); \
++		emith_lsr(d, _s, 1); \
++	} \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_asrf(d, s, cnt) do { \
++	int _s = s; \
++	if ((cnt) > 1) { \
++		emith_asr(d, s, cnt-1); \
++		_s = d; \
++	} \
++	if ((cnt) > 0) { \
++		emith_mov(FC, _s); \
++		EMIT(SH_MOVI(AT, 1)); \
++		EMIT(SH_AND(FC, AT)); \
++		emith_asr(d, _s, 1); \
++	} \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_rolf(d, s, cnt) do { \
++	emith_rol(d, s, cnt); \
++	emith_mov(FC, d); \
++	EMIT(SH_MOVI(AT, 1)); \
++	EMIT(SH_AND(FC, AT)); \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_rorf(d, s, cnt) do { \
++	emith_ror(d, s, cnt); \
++	emith_lsr(FC, d, 31); \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_rolcf(d) do { \
++	emith_lsr(AT, d, 31); \
++	emith_lsl(d, d, 1); \
++	emith_or_r_r(d, FC); \
++	emith_move_r_r(FC, AT); \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++#define emith_rorcf(d) do { \
++	emith_mov(AT, d); \
++	EMIT(SH_MOVI(FNZ, 1)); \
++	EMIT(SH_AND(AT, FNZ)); \
++	emith_lsr(d, d, 1); \
++	emith_lsl(FC, FC, 31); \
++	emith_or_r_r(d, FC); \
++	emith_move_r_r(FC, AT); \
++	emith_move_r_r(FNZ, d); \
++	emith_cmp_rs = emith_cmp_rt = -1; \
++} while (0)
++
++// ---- signed/unsigned extend ---------------------------------------------------------
++static void emith_clear_msb_(int d, int s, int count)	// bits to clear
++{
++	if (count == 24) EMIT(SH_EXTUB(d, s));
++	else if (count == 16) EMIT(SH_EXTUW(d, s));
++	else if (count <= 0) emith_mov(d, s);
++	else {
++		emith_lsl(d, s, count);
++		emith_lsr(d, d, count);
++	}
++}
++#define emith_clear_msb(d, s, count) \
++	emith_clear_msb_(d, s, count)
++
++static void emith_sext_(int d, int s, int count)	// bits to keep
++{
++	if (count == 8) EMIT(SH_EXTSB(d, s));
++	else if (count == 16) EMIT(SH_EXTSW(d, s));
++	else if (count >= 32) emith_mov(d, s);
++	else {
++		emith_lsl(d, s, 32-count);
++		emith_asr(d, d, 32-count);
++	}
++}
++#define emith_sext(d, s, count) \
++	emith_sext_(d, s, count)
++
++// ---- multiply ----------------------------------------------------------------------
++#define emith_mul(d, s1, s2) do { \
++	EMIT(SH_MULL(s1, s2)); \
++	EMIT(SH_STS_MACL(d)); \
++} while (0)
++
++#define emith_mul_u64(dlo, dhi, s1, s2) do { \
++	EMIT(SH_DMULU(s1, s2)); \
++	EMIT(SH_STS_MACL(dlo)); \
++	EMIT(SH_STS_MACH(dhi)); \
++} while (0)
++
++#define emith_mul_s64(dlo, dhi, s1, s2) do { \
++	EMIT(SH_DMULS(s1, s2)); \
++	EMIT(SH_STS_MACL(dlo)); \
++	EMIT(SH_STS_MACH(dhi)); \
++} while (0)
++
++// dhi:dlo += s1 * s2 (signed)
++#define emith_mula_s64(dlo, dhi, s1, s2) do { \
++	EMIT(SH_DMULS(s1, s2)); \
++	EMIT(SH_STS_MACL(AT)); \
++	EMIT(SH_CLRT); \
++	EMIT(SH_ADDC(dlo, AT)); \
++	EMIT(SH_STS_MACH(AT)); \
++	EMIT(SH_ADDC(dhi, AT)); \
++} while (0)
++
++// ---- load/store ----------------------------------------------------------------------
++// sz: 0 s8, 1 s16, 2 32 bit, 4 u8, 5 u16
++static void emith_ld_offs(int sz, int rd, int rs, int offs)
++{
++	if (sz == 2 && offs >= 0 && offs <= 60 && !(offs & 3)) {
++		EMIT(SH_MOVL_LD(rd, rs, offs >> 2));
++		return;
++	}
++	if (offs == 0) {
++		if (rs == AT && rd == AT && sz == 2) { EMIT(SH_MOVL_L(rd, rs)); return; }
++	} else {
++		emith_op_imm(0x300c, AT, rs, offs);   // AT = rs + offs (AT may be rs)
++		rs = AT;
++	}
++	switch (sz) {
++	case 0: case 4: EMIT(SH_MOVB_L(rd, rs)); break;
++	case 1: case 5: EMIT(SH_MOVW_L(rd, rs)); break;
++	default: EMIT(SH_MOVL_L(rd, rs)); break;
++	}
++	if (sz == 4) EMIT(SH_EXTUB(rd, rd));
++	if (sz == 5) EMIT(SH_EXTUW(rd, rd));
++}
++
++// AT = rs + rm, then load
++static void emith_ld_rr(int sz, int rd, int rs, int rm)
++{
++	emith_op3(0x300c, 1, AT, rs, rm);
++	emith_ld_offs(sz, rd, AT, 0);
++}
++
++#define emith_read_r_r_offs_ptr(r, rs, offs) \
++	emith_ld_offs(2, r, rs, offs)
++#define emith_read_r_r_offs(r, rs, offs) \
++	emith_ld_offs(2, r, rs, offs)
++#define emith_read_r_r_r_ptr(r, rs, rm) \
++	emith_ld_rr(2, r, rs, rm)
++#define emith_read_r_r_r(r, rs, rm) \
++	emith_ld_rr(2, r, rs, rm)
++#define emith_read8_r_r_offs(r, rs, offs) \
++	emith_ld_offs(4, r, rs, offs)
++#define emith_read8_r_r_r(r, rs, rm) \
++	emith_ld_rr(4, r, rs, rm)
++#define emith_read16_r_r_offs(r, rs, offs) \
++	emith_ld_offs(5, r, rs, offs)
++#define emith_read16_r_r_r(r, rs, rm) \
++	emith_ld_rr(5, r, rs, rm)
++#define emith_read8s_r_r_offs(r, rs, offs) \
++	emith_ld_offs(0, r, rs, offs)
++#define emith_read8s_r_r_r(r, rs, rm) \
++	emith_ld_rr(0, r, rs, rm)
++#define emith_read16s_r_r_offs(r, rs, offs) \
++	emith_ld_offs(1, r, rs, offs)
++#define emith_read16s_r_r_r(r, rs, rm) \
++	emith_ld_rr(1, r, rs, rm)
++
++// sz: 0 8 bit, 1 16 bit, 2 32 bit
++static void emith_st_offs(int sz, int rt, int rs, int offs)
++{
++	if (sz == 2 && offs >= 0 && offs <= 60 && !(offs & 3)) {
++		EMIT(SH_MOVL_SD(rs, rt, offs >> 2));
++		return;
++	}
++	if (offs) {
++		int at = (rt == AT ? FV : AT);	// FV only holds V info, never live here
++		if (rs == at)
++			emith_fatal("store temp");
++		emith_move_imm(at, offs);
++		EMIT(SH_ADD(at, rs));
++		rs = at;
++	}
++	switch (sz) {
++	case 0: EMIT(SH_MOVB_S(rs, rt)); break;
++	case 1: EMIT(SH_MOVW_S(rs, rt)); break;
++	default: EMIT(SH_MOVL_S(rs, rt)); break;
++	}
++}
++
++static void emith_st_rr(int sz, int rt, int rs, int rm)
++{
++	if (rt == AT)
++		emith_fatal("store temp");
++	emith_op3(0x300c, 1, AT, rs, rm);
++	emith_st_offs(sz, rt, AT, 0);
++}
++
++#define emith_write_r_r_offs_ptr(r, rs, offs) \
++	emith_st_offs(2, r, rs, offs)
++#define emith_write_r_r_r_ptr(r, rs, rm) \
++	emith_st_rr(2, r, rs, rm)
++#define emith_write_r_r_offs(r, rs, offs) \
++	emith_st_offs(2, r, rs, offs)
++#define emith_write_r_r_r(r, rs, rm) \
++	emith_st_rr(2, r, rs, rm)
++
++#define emith_ctx_read_ptr(r, offs) \
++	emith_read_r_r_offs_ptr(r, CONTEXT_REG, offs)
++#define emith_ctx_read(r, offs) \
++	emith_read_r_r_offs(r, CONTEXT_REG, offs)
++#define emith_ctx_write_ptr(r, offs) \
++	emith_write_r_r_offs_ptr(r, CONTEXT_REG, offs)
++#define emith_ctx_write(r, offs) \
++	emith_write_r_r_offs(r, CONTEXT_REG, offs)
++
++#define emith_ctx_read_multiple(r, offs, cnt, tmpr) do { \
++	int r_ = r, offs_ = offs, cnt_ = cnt;     \
++	for (; cnt_ > 0; r_++, offs_ += 4, cnt_--) \
++		emith_ctx_read(r_, offs_);        \
++} while (0)
++
++#define emith_ctx_write_multiple(r, offs, cnt, tmpr) do { \
++	int r_ = r, offs_ = offs, cnt_ = cnt;     \
++	for (; cnt_ > 0; r_++, offs_ += 4, cnt_--) \
++		emith_ctx_write(r_, offs_);       \
++} while (0)
++
++// ---- function call handling ---------------------------------------------------------
++#define CALLER_SAVED_MASK	0x00f1	// r0, r4-r7 (r1-r3 are the emitter's own)
++
++#define emith_save_caller_regs(mask) do { \
++	int _c; u32 _m = (mask) & CALLER_SAVED_MASK; \
++	for (_c = HOST_REGS-1; _c >= 0; _c--) \
++		if (_m & (1 << _c)) EMIT(SH_PUSH(_c)); \
++} while (0)
++
++#define emith_restore_caller_regs(mask) do { \
++	int _c; u32 _m = (mask) & CALLER_SAVED_MASK; \
++	for (_c = 0; _c < HOST_REGS; _c++) \
++		if (_m & (1 << _c)) EMIT(SH_POP(_c)); \
++} while (0)
++
++#define host_call(addr, args) \
++	addr
++
++#define host_arg2reg(rd, arg) \
++	rd = (arg+4)
++
++#define emith_pass_arg_r(arg, reg) \
++	emith_move_r_r_ptr(arg, reg)
++
++#define emith_pass_arg_imm(arg, imm) \
++	emith_move_r_ptr_imm(arg, imm)
++
++// ---- branching ----------------------------------------------------------------------
++#define emith_invert_branch(cond) /* inverted conditional branch */ \
++	((cond) ^ 0x01)
++
++// evaluate the emulated condition into T; returns 1 if the branch is taken on T set,
++// 0 if on T clear
++static int emith_cmpr_check(int rs, int rt, int cond)
++{
++	switch (cond) {
++	case DCOND_EQ:	EMIT(SH_CMPEQ(rs, rt)); return 1;
++	case DCOND_NE:	EMIT(SH_CMPEQ(rs, rt)); return 0;
++	case DCOND_HS:	EMIT(SH_CMPHS(rs, rt)); return 1;   // s >= t, u
++	case DCOND_LO:	EMIT(SH_CMPHS(rs, rt)); return 0;   // s <  t, u
++	case DCOND_HI:	EMIT(SH_CMPHI(rs, rt)); return 1;   // s >  t, u
++	case DCOND_LS:	EMIT(SH_CMPHI(rs, rt)); return 0;   // s <= t, u
++	case DCOND_GE:	EMIT(SH_CMPGE(rs, rt)); return 1;   // s >= t
++	case DCOND_LT:	EMIT(SH_CMPGE(rs, rt)); return 0;   // s <  t
++	case DCOND_GT:	EMIT(SH_CMPGT(rs, rt)); return 1;   // s >  t
++	case DCOND_LE:	EMIT(SH_CMPGT(rs, rt)); return 0;   // s <= t
++	}
++	return -1;
++}
++
++static int emith_cmp0_check(int rs, int cond)
++{
++	switch (cond) {
++	case DCOND_EQ:	EMIT(SH_TST(rs, rs)); return 1;
++	case DCOND_NE:	EMIT(SH_TST(rs, rs)); return 0;
++	case DCOND_HS:	EMIT(SH_SETT); return 1;            // always
++	case DCOND_LO:	EMIT(SH_CLRT); return 1;            // never
++	case DCOND_HI:	EMIT(SH_TST(rs, rs)); return 0;     // != 0
++	case DCOND_LS:	EMIT(SH_TST(rs, rs)); return 1;     // == 0
++	case DCOND_GE:	EMIT(SH_CMPPZ(rs)); return 1;
++	case DCOND_LT:	EMIT(SH_CMPPZ(rs)); return 0;
++	case DCOND_GT:	EMIT(SH_CMPPL(rs)); return 1;
++	case DCOND_LE:	EMIT(SH_CMPPL(rs)); return 0;
++	}
++	return -1;
++}
++
++static int emith_cond_check(int cond)
++{
++	int b = -1;
++
++	if (emith_cmp_rs >= 0) {
++		if (emith_cmp_rt == Z0)
++			b = emith_cmp0_check(emith_cmp_rs, cond);
++		else if (emith_cmp_rt != -1)
++			b = emith_cmpr_check(emith_cmp_rs, emith_cmp_rt, cond);
++		else if (emith_cmp_imm == 0)
++			b = emith_cmp0_check(emith_cmp_rs, cond);
++		else {
++			int c = cond;
++			if (c == DCOND_EQ || c == DCOND_NE || c == DCOND_HS || c == DCOND_LO ||
++			    c == DCOND_HI || c == DCOND_LS || c == DCOND_GE || c == DCOND_LT ||
++			    c == DCOND_GT || c == DCOND_LE) {
++				emith_move_imm(AT, emith_cmp_imm);
++				b = emith_cmpr_check(emith_cmp_rs, AT, cond);
++			}
++		}
++		if (b >= 0)
++			return b;
++	}
++
++	// shortcut for V known to be 0
++	if (emith_flg_noV) switch (cond) {
++	case DCOND_VS:	EMIT(SH_CLRT); return 1;	// never
++	case DCOND_VC:	EMIT(SH_SETT); return 1;	// always
++	case DCOND_LT:	EMIT(SH_CMPPZ(FNZ)); return 0;	// N
++	case DCOND_GE:	EMIT(SH_CMPPZ(FNZ)); return 1;	// !N
++	case DCOND_LE:	EMIT(SH_CMPPL(FNZ)); return 0;	// N || Z
++	case DCOND_GT:	EMIT(SH_CMPPL(FNZ)); return 1;	// !N && !Z
++	}
++
++	// the full monty if no shortcut
++	switch (cond) {
++	// conditions using NZ
++	case DCOND_EQ:	EMIT(SH_TST(FNZ, FNZ)); return 1;	// Z
++	case DCOND_NE:	EMIT(SH_TST(FNZ, FNZ)); return 0;	// !Z
++	case DCOND_MI:	EMIT(SH_CMPPZ(FNZ)); return 0;		// N
++	case DCOND_PL:	EMIT(SH_CMPPZ(FNZ)); return 1;		// !N
++	// conditions using C
++	case DCOND_LO:	EMIT(SH_TST(FC, FC)); return 0;		// C
++	case DCOND_HS:	EMIT(SH_TST(FC, FC)); return 1;		// !C
++	// conditions using CZ
++	case DCOND_LS:						// C || Z
++	case DCOND_HI:						// !C && !Z
++		emith_mov(AT, FC);
++		EMIT(SH_ADDI(AT, -1));	// !C: all ones
++		EMIT(SH_AND(AT, FNZ));
++		EMIT(SH_TST(AT, AT));
++		return cond == DCOND_HI ? 0 : 1;
++	// conditions using V
++	// (cmp/pz x; movt AT gives AT = !bit31(x), so AT ^ C = !(bit31(x) ^ C))
++	case DCOND_VS:						// V
++	case DCOND_VC:						// !V
++		emith_mov(AT, FV);	// V = Nt^Ns^Nd^C
++		EMIT(SH_XOR(AT, FNZ));
++		EMIT(SH_CMPPZ(AT));
++		EMIT(SH_MOVT(AT));
++		EMIT(SH_XOR(AT, FC));	// !V
++		EMIT(SH_TST(AT, AT));	// T = V
++		return cond == DCOND_VS ? 1 : 0;
++	// conditions using VNZ
++	case DCOND_LT:						// N^V
++	case DCOND_GE:						// !(N^V)
++		EMIT(SH_CMPPZ(FV));	// Nd^V = Nt^Ns^C
++		EMIT(SH_MOVT(AT));
++		EMIT(SH_XOR(AT, FC));	// !(Nd^V)
++		EMIT(SH_TST(AT, AT));	// T = Nd^V
++		return cond == DCOND_LT ? 1 : 0;
++	case DCOND_LE:						// (N^V) || Z
++	case DCOND_GT:						// !(N^V) && !Z
++		EMIT(SH_CMPPZ(FV));
++		EMIT(SH_MOVT(AT));
++		EMIT(SH_XOR(AT, FC));	// !(Nd^V): 1 or 0
++		EMIT(SH_NEG(AT, AT));	// all ones or 0
++		EMIT(SH_AND(AT, FNZ));
++		EMIT(SH_TST(AT, AT));	// T = !GT
++		return cond == DCOND_GT ? 0 : 1;
++	}
++	emith_fatal("bad condition");
++	return 1;
++}
++
++// if-then-else conditional execution helpers: a 3 slot branch, patched at the end
++#define JMP_POS(ptr) { \
++	ptr = tcache_ptr; \
++	EMIT(SH_NOP); EMIT(SH_NOP); EMIT(SH_NOP); \
++}
++
++// branch to here if T == sense
++static void emith_jmp_emit(u8 *ptr, int sense)
++{
++	u16 *p = (u16 *)ptr;
++	int d = ((u8 *)tcache_ptr - (ptr + 4)) / 2;
++	if (d >= -128 && d <= 127) {
++		p[0] = sense ? SH_BT(d) : SH_BF(d);
++		p[1] = SH_NOP;
++		p[2] = SH_NOP;
++	} else {
++		p[0] = sense ? SH_BF(1) : SH_BT(1);	// skip the bra
++		d = ((u8 *)tcache_ptr - (ptr + 2 + 4)) / 2;
++		if (d < -2048 || d > 2047)
++			emith_fatal("jump too far");
++		p[1] = SH_BRA(d);
++		p[2] = SH_NOP;
++	}
++}
++
++static void emith_jmp_emit_nc(u8 *ptr)
++{
++	u16 *p = (u16 *)ptr;
++	int d = ((u8 *)tcache_ptr - (ptr + 4)) / 2;
++	if (d < -2048 || d > 2047)
++		emith_fatal("jump too far");
++	p[0] = SH_BRA(d);
++	p[1] = SH_NOP;
++	p[2] = SH_NOP;
++}
++
++#define JMP_EMIT(cond, ptr) \
++	emith_jmp_emit(ptr, cond_m)
++#define JMP_EMIT_NC(ptr) \
++	emith_jmp_emit_nc(ptr)
++
++#define EMITH_JMP_START(cond) \
++{	int cond_m = emith_cond_check(cond); \
++	u8 *cond_ptr; \
++	JMP_POS(cond_ptr)
++
++#define EMITH_JMP_END(cond) \
++	JMP_EMIT(cond, cond_ptr); \
++}
++
++#define EMITH_JMP3_START(cond) \
++{	int cond_m = emith_cond_check(cond); \
++	u8 *cond_ptr, *else_ptr; \
++	JMP_POS(cond_ptr)
++
++#define EMITH_JMP3_MID(cond) \
++	JMP_POS(else_ptr); \
++	JMP_EMIT(cond, cond_ptr);
++
++#define EMITH_JMP3_END() \
++	JMP_EMIT_NC(else_ptr); \
++}
++
++#define EMITH_SJMP_START EMITH_JMP_START
++#define EMITH_SJMP_END EMITH_JMP_END
++
++#define EMITH_SJMP3_START EMITH_JMP3_START
++#define EMITH_SJMP3_MID EMITH_JMP3_MID
++#define EMITH_SJMP3_END EMITH_JMP3_END
++
++#define EMITH_SJMP2_START(cond) \
++	EMITH_SJMP3_START(cond)
++#define EMITH_SJMP2_MID(cond) \
++	EMITH_SJMP3_MID(cond)
++#define EMITH_SJMP2_END(cond) \
++	EMITH_SJMP3_END()
++
++// far jump: mov.l lit,AT / jmp @AT / nop / (pad) / lit, always 12 bytes
++#define FARJMP_SIZE	12
++static void emith_farjmp_at(u8 *ptr, uintptr_t target)
++{
++	u16 *p = (u16 *)ptr;
++	int lit = ((uintptr_t)ptr & 2) ? 3 : 4;	// in u16 units; always disp 1
++	p[0] = SH_MOVL_PC(AT, 1);
++	p[1] = SH_JMP(AT);
++	p[2] = SH_NOP;
++	p[3] = SH_NOP;
++	p[4] = SH_NOP;
++	p[5] = SH_NOP;
++	*(u32 *)&p[lit] = (u32)target;
++}
++
++static void emith_farjmp(uintptr_t target)
++{
++	emith_farjmp_at((u8 *)tcache_ptr, target);
++	tcache_ptr += FARJMP_SIZE;
++	COUNT_OP; COUNT_OP; COUNT_OP;
++}
++
++#define emith_jump(target) \
++	emith_farjmp((uintptr_t)(target))
++#define emith_jump_patchable(target) \
++	emith_jump(target)
++
++#define emith_jump_cond(cond, target) do { \
++	int sense_ = emith_cond_check(cond); \
++	EMIT(sense_ ? SH_BF(5) : SH_BT(5)); /* not taken: over the far jump */ \
++	emith_farjmp((uintptr_t)(target)); \
++} while (0)
++#define emith_jump_cond_patchable(cond, target) \
++	emith_jump_cond(cond, target)
++
++#define emith_jump_cond_inrange(target) 1
++
++// NB: returns position of patch for cache maintenance
++static u8 *emith_jump_patch_(u8 *ptr, uintptr_t target)
++{
++	u16 *p = (u16 *)((uintptr_t)ptr & ~1);
++	int i;
++	for (i = 0; i < 64; i++, p++)	// must skip condition check code
++		if (p[0] == SH_MOVL_PC(AT, 1) && p[1] == SH_JMP(AT))
++			break;
++	if (i == 64)
++		emith_fatal("jump to patch not found");
++	emith_farjmp_at((u8 *)p, target);
++	return (u8 *)p;
++}
++#define emith_jump_patch(ptr, target, pos) do { \
++	u8 *p_ = emith_jump_patch_((u8 *)(ptr), (uintptr_t)(target)); \
++	if ((void *)(pos) != NULL) *(u8 **)(pos) = p_; \
++} while (0)
++
++#define emith_jump_patch_inrange(ptr, target) 1
++#define emith_jump_patch_size() FARJMP_SIZE
++
++#define emith_jump_at(ptr, target) \
++	emith_farjmp_at((u8 *)(ptr), (uintptr_t)(target))
++#define emith_jump_at_size() FARJMP_SIZE
++
++#define emith_jump_reg(r) do { \
++	EMIT(SH_JMP(r)); \
++	EMIT(SH_NOP); \
++} while (0)
++
++#define emith_jump_ctx(offs) do { \
++	emith_ctx_read_ptr(AT, offs); \
++	emith_jump_reg(AT); \
++} while (0)
++
++#define emith_call_reg(r) do { \
++	EMIT(SH_JSR(r)); \
++	EMIT(SH_NOP); \
++} while (0)
++
++#define emith_call(target) do { \
++	emith_move_r_ptr_imm(AT, target); \
++	emith_call_reg(AT); \
++} while (0)
++#define emith_call_cond(cond, target) \
++	emith_call(target)
++
++#define emith_abicall_ctx(offs) do { \
++	emith_ctx_read_ptr(AT, offs); \
++	emith_call_reg(AT); \
++} while (0)
++
++#define emith_abijump(target) \
++	emith_jump(target)
++#define emith_abijump_reg(r) \
++	emith_jump_reg(r)
++#define emith_abicall(target) \
++	emith_call(target)
++#define emith_abicall_reg(r) \
++	emith_call_reg(r)
++
++#define emith_call_cleanup()	/**/
++
++#define emith_ret() do { \
++	EMIT(SH_RTS); \
++	EMIT(SH_NOP); \
++} while (0)
++
++#define emith_ret_to_ctx(offs) do { \
++	EMIT(SH_STS_PR(AT)); \
++	emith_ctx_write_ptr(AT, offs); \
++} while (0)
++
++#define emith_add_r_ret(r) do { \
++	EMIT(SH_STS_PR(AT)); \
++	emith_add_r_r_ptr(r, AT); \
++} while (0)
++
++#define emith_push_ret(r) do { \
++	EMIT(SH_PUSH_PR); \
++	if ((r) >= 0) EMIT(SH_PUSH(r)); \
++} while (0)
++
++#define emith_pop_and_ret(r) do { \
++	if ((r) >= 0) EMIT(SH_POP(r)); \
++	EMIT(SH_POP_PR); \
++	emith_ret(); \
++} while (0)
++
++// ---- emitter ABI stuff ----------------------------------------------------------------
++extern void arch_icache_sync_range(uintptr_t start, size_t count);
++static void emith_host_sync(void *base, void *end)
++{
++	if ((u8 *)end > (u8 *)base)
++		arch_icache_sync_range((uintptr_t)base, (u8 *)end - (u8 *)base);
++}
++
++#define emith_insn_ptr()	((u8 *)tcache_ptr)
++#define	emith_flush()		/**/
++#define host_instructions_updated(base, end, force) emith_host_sync((void *)(base), (void *)(end))
++#define	emith_update_cache()	/**/
++#define emith_rw_offs_max()	0x7f
++#define emith_uext_ptr(r)	/**/
++
++// ---- SH2 drc specific ---------------------------------------------------------------
++#define emith_sh2_drc_entry() do { \
++	int _c; \
++	EMIT(SH_PUSH_PR); \
++	for (_c = 8; _c <= 14; _c++) EMIT(SH_PUSH(_c)); \
++} while (0)
++#define emith_sh2_drc_exit() do { \
++	int _c; \
++	for (_c = 14; _c >= 8; _c--) EMIT(SH_POP(_c)); \
++	EMIT(SH_POP_PR); \
++	emith_ret(); \
++} while (0)
++
++// NB: assumes a is in arg0, tab, func and mask are temp
++#define emith_sh2_rcall(a, tab, func, mask) do { \
++	emith_lsr(mask, a, SH2_READ_SHIFT); \
++	emith_add_r_r_r_lsl_ptr(tab, tab, mask, PTR_SCALE+1); \
++	emith_read_r_r_offs_ptr(func, tab, 0); \
++	emith_read_r_r_offs(mask, tab, PTR_SIZE); \
++	emith_addf_r_r_r_ptr(func, func, func); \
++} while (0)
++
++// NB: assumes a, val are in arg0 and arg1, tab and func are temp
++#define emith_sh2_wcall(a, val, tab, func) do { \
++	emith_lsr(func, a, SH2_WRITE_SHIFT); \
++	emith_lsl(func, func, PTR_SCALE); \
++	emith_read_r_r_r_ptr(func, tab, func); \
++	emith_move_r_r_ptr(6, CONTEXT_REG); /* arg2 */ \
++	emith_abijump_reg(func); \
++} while (0)
++
++#define emith_sh2_delay_loop(cycles, reg) do {			\
++	int sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);	\
++	int t1 = rcache_get_tmp();				\
++	int t2 = rcache_get_tmp();				\
++	int t3 = rcache_get_tmp();				\
++	/* if (sr < 0) return */				\
++	emith_cmp_r_imm(sr, 0);					\
++	EMITH_JMP_START(DCOND_LE);				\
++	/* turns = sr.cycles / cycles */			\
++	emith_asr(t2, sr, 12);					\
++	emith_move_r_imm(t3, (u32)((1ULL<<32) / (cycles)));	\
++	emith_mul_u64(t1, t2, t2, t3); /* multiply by 1/x */	\
++	rcache_free_tmp(t3);					\
++	if (reg >= 0) {						\
++		/* if (reg <= turns) turns = reg-1 */		\
++		t3 = rcache_get_reg(reg, RC_GR_RMW, NULL);	\
++		emith_cmp_r_r(t3, t2);				\
++		EMITH_SJMP_START(DCOND_HI);			\
++		emith_sub_r_r_imm(t2, t3, 1);			\
++		EMITH_SJMP_END(DCOND_HI);			\
++		/* if (reg <= 1) turns = 0 */			\
++		emith_cmp_r_imm(t3, 1);				\
++		EMITH_SJMP_START(DCOND_HI);			\
++		emith_move_r_imm(t2, 0);			\
++		EMITH_SJMP_END(DCOND_HI);			\
++		/* reg -= turns */				\
++		emith_sub_r_r(t3, t2);				\
++	}							\
++	/* sr.cycles -= turns * cycles; */			\
++	emith_move_r_imm(t1, cycles);				\
++	emith_mul(t1, t2, t1);					\
++	emith_sub_r_r_r_lsl(sr, sr, t1, 12);			\
++	EMITH_JMP_END(DCOND_LE);				\
++	rcache_free_tmp(t1);					\
++	rcache_free_tmp(t2);					\
++} while (0)
++
++/*
++ * T = !carry(Rn = (Rn << 1) | T)
++ * if Q
++ *   C = carry(Rn += Rm)
++ * else
++ *   C = carry(Rn -= Rm)
++ * T ^= C
++ */
++#define emith_sh2_div1_step(rn, rm, sr) do {      \
++	int t_ = rcache_get_tmp();                \
++	emith_and_r_r_imm(t_, sr, T);             \
++	emith_lsr(FC, rn, 31); /*Rn = (Rn<<1)+T*/ \
++	emith_lsl(rn, rn, 1);                     \
++	emith_or_r_r(t_, rn);                     \
++	emith_or_r_imm(sr, T); /* T = !carry */   \
++	emith_eor_r_r(sr, FC);                    \
++	emith_tst_r_imm(sr, Q);  /* if (Q ^ M) */ \
++	EMITH_JMP3_START(DCOND_EQ);               \
++	emith_add_r_r_r(rn, t_, rm);              \
++	emith_sltu(FC, rn, t_);                   \
++	EMITH_JMP3_MID(DCOND_EQ);                 \
++	emith_sub_r_r_r(rn, t_, rm);              \
++	emith_sltu(FC, t_, rn);                   \
++	EMITH_JMP3_END();                         \
++	emith_eor_r_r(sr, FC); /* T ^= carry */   \
++	rcache_free_tmp(t_);                      \
++} while (0)
++
++/* mh:ml += rn*rm, does saturation if required by S bit. rn, rm must be TEMP */
++#define emith_sh2_macl(ml, mh, rn, rm, sr) do {   \
++	emith_tst_r_imm(sr, S);                   \
++	EMITH_SJMP_START(DCOND_EQ);               \
++	/* MACH top 16 bits unused if saturated. sign ext for overfl detect */ \
++	emith_sext(mh, mh, 16);                   \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++	emith_mula_s64(ml, mh, rn, rm);           \
++	emith_tst_r_imm(sr, S);                   \
++	EMITH_SJMP_START(DCOND_EQ);               \
++	/* overflow if top 17 bits of MACH aren't all 1 or 0 */ \
++	/* to check: add MACH >> 31 to MACH >> 15. this is 0 if no overflow */ \
++	emith_asr(rn, mh, 15);                    \
++	emith_add_r_r_r_lsr(rn, rn, mh, 31); /* sum = (MACH>>31)+(MACH>>15) */ \
++	emith_teq_r_r(rn, Z0); /* (need only N and Z flags) */ \
++	EMITH_SJMP_START(DCOND_EQ); /* sum != 0 -> -ovl */ \
++	emith_move_r_imm(ml, 0x00000000);         \
++	emith_move_r_imm(mh, 0x00008000);         \
++	EMITH_SJMP_START(DCOND_MI); /* sum > 0 -> +ovl */ \
++	emith_sub_r_imm(ml, 1); /* 0xffffffff */  \
++	emith_sub_r_imm(mh, 1); /* 0x00007fff */  \
++	EMITH_SJMP_END(DCOND_MI);                 \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++} while (0)
++
++/* mh:ml += rn*rm, does saturation if required by S bit. rn, rm must be TEMP */
++#define emith_sh2_macw(ml, mh, rn, rm, sr) do {   \
++	emith_tst_r_imm(sr, S);                   \
++	EMITH_SJMP_START(DCOND_EQ);               \
++	/* XXX: MACH should be untouched when S is set? */ \
++	emith_asr(mh, ml, 31); /* sign ext MACL to MACH for ovrfl check */ \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++	emith_mula_s64(ml, mh, rn, rm);           \
++	emith_tst_r_imm(sr, S);                   \
++	EMITH_SJMP_START(DCOND_EQ);               \
++	/* overflow if top 33 bits of MACH:MACL aren't all 1 or 0 */ \
++	/* to check: add MACL[31] to MACH. this is 0 if no overflow */ \
++	emith_lsr(rn, ml, 31);                    \
++	emith_add_r_r(rn, mh); /* sum = MACH + ((MACL>>31)&1) */ \
++	emith_teq_r_r(rn, Z0); /* (need only N and Z flags) */ \
++	EMITH_SJMP_START(DCOND_EQ); /* sum != 0 -> overflow */ \
++	/* XXX: LSB signalling only in SH1, or in SH2 too? */ \
++	emith_move_r_imm(mh, 0x00000001); /* LSB of MACH */ \
++	emith_move_r_imm(ml, 0x80000000); /* -ovrfl */ \
++	EMITH_SJMP_START(DCOND_MI); /* sum > 0 -> +ovrfl */ \
++	emith_sub_r_imm(ml, 1); /* 0x7fffffff */  \
++	EMITH_SJMP_END(DCOND_MI);                 \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++	EMITH_SJMP_END(DCOND_EQ);                 \
++} while (0)
++
++#define emith_write_sr(sr, srcr) do { \
++	emith_lsr(sr, sr  , 10); emith_lsl(sr, sr, 10); \
++	emith_lsl(AT, srcr, 22); emith_lsr(AT, AT, 22); \
++	emith_or_r_r(sr, AT); \
++} while (0)
++
++#define emith_carry_to_t(sr, is_sub) do { \
++	emith_and_r_imm(sr, 0xfffffffe); \
++	emith_or_r_r(sr, FC); \
++} while (0)
++
++#define emith_t_to_carry(sr, is_sub) do { \
++	emith_mov(FC, sr); \
++	EMIT(SH_MOVI(AT, 1)); \
++	EMIT(SH_AND(FC, AT)); \
++} while (0)
++
++#define emith_tpop_carry(sr, is_sub) do { \
++	emith_t_to_carry(sr, is_sub); \
++	emith_eor_r_r(sr, FC); \
++} while (0)
++
++#define emith_tpush_carry(sr, is_sub) \
++	emith_or_r_r(sr, FC)
++
++#ifdef T
++// T bit handling
++#define emith_invert_cond(cond) \
++	((cond) ^ 1)
++
++static void emith_clr_t_cond(int sr)
++{
++  emith_bic_r_imm(sr, T);
++}
++
++static void emith_set_t_cond(int sr, int cond)
++{
++  int sense = emith_cond_check(cond);
++  if (sense) {
++    EMIT(SH_MOVT(AT));
++  } else {
++    EMIT(SH_MOVI(AT, -1));
++    EMIT(SH_NEGC(AT, AT));	// AT = 0 - (-1) - T = !T
++  }
++  EMIT(SH_OR(sr, AT));
++}
++
++#define emith_get_t_cond()      -1
++
++#define emith_sync_t(sr)	((void)sr)
++
++#define emith_invalidate_t()
++
++static void emith_set_t(int sr, int val)
++{
++  if (val)
++    emith_or_r_imm(sr, T);
++  else
++    emith_bic_r_imm(sr, T);
++}
++
++static int emith_tst_t(int sr, int tf)
++{
++  emith_tst_r_imm(sr, T);
++  return tf ? DCOND_NE: DCOND_EQ;
++}
++#endif
 diff --git a/third_party/picodrive/cpu/fame/fame.h b/third_party/picodrive/cpu/fame/fame.h
 index 3bfcfc9..8dacbde 100644
 --- a/third_party/picodrive/cpu/fame/fame.h
@@ -344,11 +1914,53 @@ index c965ac6..de35e41 100644
  
  static u32 initialised = 0;
  
+diff --git a/third_party/picodrive/cpu/sh2/compiler.c b/third_party/picodrive/cpu/sh2/compiler.c
+index 4e19227..1f5d2de 100644
+--- a/third_party/picodrive/cpu/sh2/compiler.c
++++ b/third_party/picodrive/cpu/sh2/compiler.c
+@@ -491,6 +491,8 @@ static void rcache_free_tmp(int hr);
+ #include "../drc/emit_x86.c"
+ #elif defined(__x86_64__) || defined(_M_X64)
+ #include "../drc/emit_x86.c"
++#elif defined(__SH4__) || defined(__sh__)   // VRDE (NAOMI)
++#include "../drc/emit_sh4.c"
+ #else
+ #error unsupported arch
+ #endif
 diff --git a/third_party/picodrive/cpu/sh2/mame/sh2pico.c b/third_party/picodrive/cpu/sh2/mame/sh2pico.c
-index 3a7477f..eb61ec9 100644
+index 3a7477f..57fd583 100644
 --- a/third_party/picodrive/cpu/sh2/mame/sh2pico.c
 +++ b/third_party/picodrive/cpu/sh2/mame/sh2pico.c
-@@ -122,6 +122,66 @@ static unsigned int op_refs[0x10000];
+@@ -19,6 +19,12 @@ typedef u8  UINT8;
+ 
+ #ifdef DRC_SH2
+ 
++// VRDE (NAOMI): the HUD hook, as in the plain build below
++extern void (*vrde_sh2_access_hook)(int is_slave, unsigned int pc, unsigned int address,
++	unsigned int value, int size, int is_write);
++#define VRDE_REPORT(a, d, size, w) do { if (vrde_sh2_access_hook) \
++	vrde_sh2_access_hook(sh2->is_slave, sh2->ppc, a, (size) == 4 ? (d) : (d) & ((1u << ((size) * 8)) - 1), size, w); } while (0)
++
+ // this nasty conversion is needed for drc-expecting memhandlers
+ #define MAKE_READFUNC(name, cname) \
+ static __inline unsigned int name(SH2 *sh2, unsigned int a) \
+@@ -26,6 +32,7 @@ static __inline unsigned int name(SH2 *sh2, unsigned int a) \
+ 	unsigned int ret; \
+ 	sh2->sr |= (sh2->icount << 12) | (sh2->no_polling); \
+ 	ret = cname(a, sh2); \
++	VRDE_REPORT(a, ret, (cname == p32x_sh2_read8 ? 1 : cname == p32x_sh2_read16 ? 2 : 4), 0); \
+ 	sh2->icount = (signed int)sh2->sr >> 12; \
+ 	sh2->no_polling = (sh2->sr & SH2_NO_POLLING); \
+ 	sh2->sr &= 0x3f3; \
+@@ -35,6 +42,7 @@ static __inline unsigned int name(SH2 *sh2, unsigned int a) \
+ #define MAKE_WRITEFUNC(name, cname) \
+ static __inline void name(SH2 *sh2, unsigned int a, unsigned int d) \
+ { \
++	VRDE_REPORT(a, d, (cname == p32x_sh2_write8 ? 1 : cname == p32x_sh2_write16 ? 2 : 4), 1); \
+ 	sh2->sr |= (sh2->icount << 12) | (sh2->no_polling); \
+ 	cname(a, d, sh2); \
+ 	sh2->icount = (signed int)sh2->sr >> 12; \
+@@ -122,6 +130,66 @@ static unsigned int op_refs[0x10000];
  
  #ifndef DRC_CMP
  
@@ -415,7 +2027,7 @@ index 3a7477f..eb61ec9 100644
  int sh2_execute_interpreter(SH2 *sh2, int cycles)
  {
  	UINT32 opcode;
-@@ -153,6 +213,9 @@ int sh2_execute_interpreter(SH2 *sh2, int cycles)
+@@ -153,6 +221,9 @@ int sh2_execute_interpreter(SH2 *sh2, int cycles)
  		}
  		else
  		{
@@ -426,7 +2038,7 @@ index 3a7477f..eb61ec9 100644
  			opcode = (UINT32)(UINT16)RW(sh2, sh2->pc);
  		}
 diff --git a/third_party/picodrive/pico/32x/32x.c b/third_party/picodrive/pico/32x/32x.c
-index 52b0f7b..2867390 100644
+index 52b0f7b..63508af 100644
 --- a/third_party/picodrive/pico/32x/32x.c
 +++ b/third_party/picodrive/pico/32x/32x.c
 @@ -1,3 +1,5 @@
@@ -435,7 +2047,7 @@ index 52b0f7b..2867390 100644
  /*
   * PicoDrive
   * (C) notaz, 2009,2010,2013
-@@ -473,9 +475,351 @@ static void p32x_run_events(unsigned int until)
+@@ -473,9 +475,354 @@ static void p32x_run_events(unsigned int until)
        oldest, event_time_next);
  }
  
@@ -690,6 +2302,8 @@ index 52b0f7b..2867390 100644
 +  sh2->state &= ~(SH2_STATE_CPOLL | SH2_STATE_VPOLL | SH2_STATE_RPOLL | SH2_STATE_SLEEP);
 +  sh2->state |= SH2_STATE_RUN;
 +  vrde_sh2_access_hook = hud_hook;
++  int (*run)(SH2 *, int) = sh2->run;   // the interpreter even with the recompiler on
++  sh2->run = sh2_execute_interpreter;
 +  for (i = 0; i < 1000; i++) {        // at most 1000 x 200 cycles
 +    sh2_execute(sh2, 200);
 +    vrde_hud_cycles += 200;
@@ -697,6 +2311,7 @@ index 52b0f7b..2867390 100644
 +      break;
 +  }
 +  vrde_sh2_access_hook = hook;
++  sh2->run = run;
 +  if (type >= 0 && type < 16) {
 +    vrde_hud_type_cycles[type] += (i + 1) * 200;
 +    if (i == 1000)
@@ -787,7 +2402,7 @@ index 52b0f7b..2867390 100644
  
    pevt_log_sh2_o(sh2, EVT_RUN_START);
    sh2->state |= SH2_STATE_RUN;
-@@ -483,7 +827,9 @@ static void run_sh2(SH2 *sh2, unsigned int m68k_cycles)
+@@ -483,7 +830,9 @@ static void run_sh2(SH2 *sh2, unsigned int m68k_cycles)
    elprintf_sh2(sh2, EL_32X, "+run %u %d @%08x",
      sh2->m68krcycles_done, cycles, sh2->pc);
  

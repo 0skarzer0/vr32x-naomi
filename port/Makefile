@@ -28,6 +28,13 @@ CORE_SOURCES := $(addprefix $(PICO)/, \
 	pico/sound/ym2413.c pico/sound/vgm.c pico/sound/mix.c \
 	cpu/fame/famec.c cpu/cz80/cz80.c cpu/drc/cmn.c cpu/sh2/sh2.c cpu/sh2/mame/sh2pico.c \
 	unzip/unzip.c)
+# VR_DRC (1 por defecto): el recompilador de SH-2 de PicoDrive con el backend de SH-4 (cpu/drc/emit_sh4.c, en
+# vrde-naomi.patch); VR_DRC=0, solo el intérprete. Al cambiarlo, borrar $(BUILD): cambia la estructura SH2.
+VR_DRC ?= 1
+ifeq ($(VR_DRC),1)
+CORE_SOURCES += $(PICO)/cpu/sh2/compiler.c
+DRC_DEFINES := -DDRC_SH2
+endif
 VRDE_SOURCES := $(addprefix $(VRDE)/src/, core.c m68kpatch.c analog.c hle.c hud.c)
 ZLIB_SOURCES := $(addprefix $(ZLIB)/, adler32.c crc32.c inflate.c inffast.c inftrees.c zutil.c deflate.c trees.c \
 	compress.c uncompr.c gzlib.c gzread.c gzwrite.c gzclose.c infback.c)
@@ -38,7 +45,7 @@ OBJS := $(patsubst $(VRDE)/%.c,$(BUILD)/vrde/%.o,$(CORE_SOURCES) $(VRDE_SOURCES)
 	$(BUILD)/port/main.o
 
 # HLE_INTEGER_ONLY: el HLE no calcula los vértices exactos (solo dibujamos los enteros del SH-2)
-DEFINES := -DEMU_F68K -D_USE_CZ80 -DEL_LOGMASK=EL_STATUS -DNAOMI_HOST -DHLE_INTEGER_ONLY
+DEFINES := -DEMU_F68K -D_USE_CZ80 -DEL_LOGMASK=EL_STATUS -DNAOMI_HOST -DHLE_INTEGER_ONLY $(DRC_DEFINES)
 INC     := -I$(PICO) -I$(VRDE)/src -I$(ZLIB)
 # -O2 de KOS_CFLAGS; el núcleo tiene avisos que no son nuestros
 # -MMD -MP: cada objeto apunta las cabeceras que incluye ($(BUILD)/**/*.d), y cambiar una lo recompila

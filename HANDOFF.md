@@ -92,6 +92,19 @@ SH-2 a SH-4** (backend `emit_sh4.c` para el DRC de PicoDrive, como `emit_mips.c`
 PowerVR: aun con los SH-2 gratis, lo demás son ~35 ms por cuadro. Imagen MD5 ecf6848c…, en la carpeta del usuario,
 sin subir (la .251 no respondía) ni probar en placa.
 
+**Recompilador de SH-2 para SH-4 (2026-12-01):** backend nuevo `cpu/drc/emit_sh4.c` para el DRC de PicoDrive (en
+`vrde-naomi.patch`; hecho a partir de `emit_riscv.c`). Activo por defecto (`VR_DRC ?= 1` en `port/Makefile`;
+`VR_DRC=0` = solo intérprete; al cambiarlo hay que borrar `$WORK/build`). Decisiones: r1 AT, r2/r3/r11 banderas
+emuladas (FNZ/FC/FV), r14 contexto, r13 SR, r12 R0; constantes de `mov #imm8` o de un pool de literales
+(`mov.l @(disp,pc)`, se vacía cada 0x200 bytes en `emith_pool_check`); saltos lejanos siempre de 12 bytes
+(`mov.l lit,r1 / jmp @r1 / nop / lit`), y los condicionales se invierten sobre uno; los bloques `EMITH_JMP_*`
+reservan 3 instrucciones (`bt`/`bf` corto, o `bf +1 / bra / nop`). Cachés: `arch_icache_sync_range`. El HUD de
+carrera sigue en el intérprete (necesita su gancho de accesos, también en la variante DRC de `sh2pico.c`).
+En Flycast: **menús 12,3 -> 25 cuadros/s**, la carrera igual; los menús, la carrera y la demo se ven bien. Entre
+pantallas de menú salen rayas horizontales unos cuadros: parece la transición del propio juego (sin comprobar
+contra el intérprete cuadro a cuadro: el DRC no cuenta ciclos igual y los estados divergen). Imagen MD5
+c086b6a2…, en la carpeta del usuario, sin subir (la .251 no respondía) **ni probar en placa**.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).
