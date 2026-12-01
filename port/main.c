@@ -275,7 +275,11 @@ static void video_init(void)
 {
 	pvr_init_params_t params = {
 		{ PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32, PVR_BINSIZE_0, PVR_BINSIZE_32 },
-		1024 * 1024, 0, 0, 0, 0, 0
+		1024 * 1024, 0, 0, 0,
+		/* opb_overflow_count: espacio de sobra para las listas de cada casilla de 32x32. Sin él, en la placa las
+		 * casillas del horizonte (muchos polígonos pequeños) se quedaban sin sitio y perdían los últimos (la
+		 * carretera), y se veía lo de debajo (bloques verdes de hierba); Flycast no tiene ese límite. Como F-Zero X. */
+		3, 0
 	};
 	pvr_init(&params);
 	pvr_set_bg_color(0, 0, 0);

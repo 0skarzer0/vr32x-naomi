@@ -72,6 +72,16 @@ con `pk.py` en segundo plano: tarda ~2 min, y `pi.py` corta a los 60 s): Z80 9,6
 `sq_fast_cpy` 5,2 % (subidas de texturas), HLE ~12 % (`hle_polygons`, `draw_model`, `emit`, `build`, `divdi3`).
 Tiempo libre 0,8 %. Faltan ~6 ms por cuadro para 60.
 
+**Bloques verdes en la carretera (fotos del usuario, 2026-12-01):** rectángulos de hierba sobre la carretera junto al
+horizonte, solo en placa. Son casillas de 32x32 del PowerVR que se quedan sin sitio en su lista de polígonos (muchos
+polígonos pequeños en el horizonte) y pierden los últimos; Flycast no tiene ese límite. Arreglado con
+`opb_overflow_count = 3` en `pvr_init` (como F-Zero X). Imagen MD5 33f59ad8…, en la carpeta del usuario; **sin subir**
+(la .251 no respondía) **ni probar en placa**.
+
+**Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
+propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
+`fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).
+
 **Pendiente, por orden:** (1) **rendimiento en placa** (ideas por lo medido: el cielo solo en las líneas que se
 ven o a menos resolución, FM a menos muestras, por qué el Z80 sigue en 9,6 %, menos subidas de textura); (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
 ~11 ms en Flycast); idea: el FAME en ensamblador del SH-4 de Gens4All (API distinta: trabajo largo); (3) los menús
