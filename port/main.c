@@ -47,6 +47,7 @@ struct vr_live {
 	uint32_t s_core, s_hud, s_post, s_wait, s_video;
 	/* en los menús (SH-2 en marcha): cuadros y µs del cuadro entero (emulación + vídeo), para comparar versiones */
 	uint32_t m_frames, s_menu;
+	uint32_t m_core, m_drawn;   /* de s_menu, la emulación (núcleo); cuadros con imagen */
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
@@ -555,6 +556,9 @@ int main(int argc, char **argv)
 	uint64_t second_start, t0, t1, t2, t3;
 	uint32_t frames_this_second = 0, avg = 0;
 	int md_render_next = 1;
+	int menu_fs = -1, menu_skipped = 0;
+	int first_frame = 1;
+	uint32_t pace_vbl = vblank_count, pace_frames = 0;
 	const hle_frame_t *draw_list = NULL;
 
 	(void) argc;
@@ -582,6 +586,18 @@ int main(int argc, char **argv)
 
 	second_start = timer_us_gettime64();
 	for (;;) {
+		/* ritmo: como mucho un cuadro emulado por vblank de media (no correr de más cuando no se pinta). Tras
+		 * un cuadro lento (uno con imagen) los rápidos recuperan hasta 4 cuadros de retraso; más, se da por
+		 * perdido */
+		{
+			uint32_t vb = vblank_count;
+			int32_t behind = (int32_t)(vb - pace_vbl) - (int32_t)pace_frames;
+			if (behind > 4)
+				pace_vbl += behind - 4;
+			while ((int32_t)(vblank_count - pace_vbl) < (int32_t)pace_frames)
+				thd_pass();
+			pace_frames++;
+		}
 		uint16_t buttons = pad_read();
 #ifdef VR_AUTOPAD
 		buttons |= autopad(vr_live.frames);
@@ -592,7 +608,21 @@ int main(int argc, char **argv)
 		/* Con los SH-2 parados, PicoDrive pinta solo la capa de Mega Drive (la del 32X la componemos nosotros: el 3D
 		 * del HLE, el HUD y las franjas, hud_compose), y solo en el cuadro en que el 32X empieza a mostrar una imagen
 		 * nueva (20 por segundo en carrera): así todo cambia a la vez y se ahorran dos de cada tres cuadros. */
-		PicoIn.skipFrame = vrde_sh2_off ? !md_render_next : 0;
+		/* En los menús (SH-2 en marcha), igual: solo cuando el 32X acaba de cambiar de imagen (su FS), o como
+		 * mucho cada 3 cuadros (lo que cambie solo en la Mega Drive llega con ese retraso). El juego muestra
+		 * imágenes nuevas a 20-30 por segundo: así no se pintan dos veces las mismas. */
+		if (vrde_sh2_off)
+			PicoIn.skipFrame = !md_render_next;
+		else {
+			int fs = Pico32xMem != NULL ? (Pico32x.vdp_regs[0x0a / 2] & P32XV_FS) : 0;
+			PicoIn.skipFrame = !(fs != menu_fs || menu_skipped >= 2);
+			if (PicoIn.skipFrame)
+				menu_skipped++;
+			else {
+				menu_skipped = 0;
+				menu_fs = fs;
+			}
+		}
 		/* y de la Mega Drive solo el plano B (el cielo): el plano A y los sprites no se ven en carrera ni en la demo
 		 * (comprobado en PC en 9000 cuadros: las mismas pantallas sin ellos) */
 		if (vrde_sh2_off)
@@ -620,9 +650,17 @@ int main(int argc, char **argv)
 		t1 = timer_us_gettime64();
 		audio_push(core_audio_samples, core_audio_frame_count);
 		t2 = timer_us_gettime64();
-		pvr_wait_ready();
-		uint64_t tw = timer_us_gettime64();
-		video_frame(draw_list);
+		/* Sin imagen nueva (PicoDrive no pintó: menús y carrera) no se manda escena al PowerVR: se queda la
+		 * anterior en pantalla y no se espera a que acabe. El ritmo lo pone el contador de vblanks (abajo). */
+		uint64_t tw;
+		if (PicoIn.skipFrame && !first_frame) {
+			tw = timer_us_gettime64();
+		} else {
+			pvr_wait_ready();
+			tw = timer_us_gettime64();
+			video_frame(draw_list);
+			first_frame = 0;
+		}
 		t3 = timer_us_gettime64();
 		if (vrde_sh2_off) {
 #define EMA(field, v) vr_live.field = vr_live.field - vr_live.field / 64 + (uint32_t) (v)
@@ -640,6 +678,8 @@ int main(int argc, char **argv)
 		}		else if (vr_live.frames > 600) {   /* sin los logos del arranque */
 			vr_live.m_frames++;
 			vr_live.s_menu += (uint32_t) (t3 - t0);
+			vr_live.m_core += (uint32_t) (tc - t0);
+			vr_live.m_drawn += !PicoIn.skipFrame;
 		}
 
 		vr_live.emu_us = (uint32_t) (t1 - t0);

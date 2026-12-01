@@ -105,6 +105,17 @@ pantallas de menú salen rayas horizontales unos cuadros: parece la transición 
 contra el intérprete cuadro a cuadro: el DRC no cuenta ciclos igual y los estados divergen). Imagen MD5
 c086b6a2…, en la carpeta del usuario, sin subir (la .251 no respondía) **ni probar en placa**.
 
+**Menús con el recompilador, segunda tanda (2026-12-01):**
+- Las rayas horizontales entre pantallas de menú son del juego: salen igual con el intérprete (`VR_DRC=0`).
+- En los menús PicoDrive solo pinta cuando el 32X cambia de imagen (su bit FS) o cada 3 cuadros (`menu_fs`).
+- Sin imagen nueva (menús y carrera) no se manda escena al PowerVR ni se espera por él; el ritmo lo da el contador
+  de vblanks (como mucho un cuadro por vblank de media, recuperando hasta 4 de retraso: `pace_*` en `main.c`).
+- La espera del PWM con el recompilador: no hay `ppc`, así que basta con que el maestro lea la cola llena.
+Flycast: menús **33,7 cuadros/s** de trabajo (contador ~30; títulos 60), casi todo emulación (`vr_live.m_core`;
+pinta 2 de cada 5 cuadros); carrera 15,6 ms por cuadro (vídeo 0,5, antes 1,0). El perfilador por vblank ya no
+vale para los menús (cae en la espera del ritmo): descartar las muestras de `main`. `vr_live` en `0x8c105ee0`.
+Imagen MD5 8b528001…, en la carpeta del usuario, sin subir ni probar en placa.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).
