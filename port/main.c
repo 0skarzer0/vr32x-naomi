@@ -45,6 +45,8 @@ struct vr_live {
 	uint32_t hle_us_total, hle_builds;
 	/* las mismas partes sumadas en toda la carrera (µs), para comparar versiones: dividir por r_frames */
 	uint32_t s_core, s_hud, s_post, s_wait, s_video;
+	/* en los menús (SH-2 en marcha): cuadros y µs del cuadro entero (emulación + vídeo), para comparar versiones */
+	uint32_t m_frames, s_menu;
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
@@ -52,7 +54,13 @@ static volatile uint32_t vblank_count;
 /* perfilador: en cada vblank, el PC y el PR interrumpidos (tools/pcprof.py los cuenta por función) */
 #define PCPROF_N 8192
 struct { char magic[8]; uint32_t pos; uint32_t pc[PCPROF_N][2]; } vr_pcprof = { "VRPCPRF" };
+#if defined(VR_PROF_MENUS)
+int vr_pcprof_race_only = 2;   /* VR_CFLAGS=-DVR_PROF_MENUS: solo con los SH-2 en marcha (menús) */
+#elif defined(VR_PROF_ALL)
+int vr_pcprof_race_only = 0;   /* VR_CFLAGS=-DVR_PROF_ALL: todo */
+#else
 int vr_pcprof_race_only = 1;   /* solo con los SH-2 parados (carrera y demo) */
+#endif
 
 static void vblank_irq(uint32_t code, void *data)
 {
@@ -60,10 +68,20 @@ static void vblank_irq(uint32_t code, void *data)
 
 	(void) code;
 	(void) data;
-	if (c && (vrde_sh2_off || !vr_pcprof_race_only)) {
+	if (c && (vr_pcprof_race_only == 0 || (vr_pcprof_race_only == 1) == (vrde_sh2_off != 0))) {
 		uint32_t k = vr_pcprof.pos++ % PCPROF_N;
+#ifdef VR_PROF_SH2
+		/* VR_CFLAGS=-DVR_PROF_SH2: dónde están los dos SH-2 (maestro, esclavo) en vez del SH-4 */
+		{
+			extern SH2 *vrde_cur_sh2;   /* el que está ejecutando el intérprete (pico/32x/32x.c), o NULL */
+			SH2 *cur = vrde_cur_sh2;
+			vr_pcprof.pc[k][0] = cur ? (cur->pc & 0x7FFFFFFF) | (uint32_t) (cur == &ssh2) << 31 : 0xFFFFFFFF;
+			vr_pcprof.pc[k][1] = c->pc;
+		}
+#else
 		vr_pcprof.pc[k][0] = c->pc;
 		vr_pcprof.pc[k][1] = c->pr;
+#endif
 	}
 	vblank_count++;
 	vr_live.vblanks = vblank_count;
@@ -619,6 +637,9 @@ int main(int argc, char **argv)
 			vr_live.s_wait += (uint32_t) (tw - t2);
 			vr_live.s_video += (uint32_t) (t3 - tw);
 			vr_live.r_frames++;
+		}		else if (vr_live.frames > 600) {   /* sin los logos del arranque */
+			vr_live.m_frames++;
+			vr_live.s_menu += (uint32_t) (t3 - t0);
 		}
 
 		vr_live.emu_us = (uint32_t) (t1 - t0);

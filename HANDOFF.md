@@ -78,6 +78,20 @@ polígonos pequeños en el horizonte) y pierden los últimos; Flycast no tiene e
 `opb_overflow_count = 3` en `pvr_init` (como F-Zero X). Imagen MD5 33f59ad8…, en la carpeta del usuario; **sin subir**
 (la .251 no respondía) **ni probar en placa**.
 
+**Menús (2026-12-01):** perfil en Flycast con `VR_CFLAGS=-DVR_PROF_MENUS -DVR_PROF_SH2` (el perfilador apunta qué
+SH-2 corre el intérprete y su PC; `vrde_cur_sh2` en `run_sh2`): ~60 % del tiempo en el intérprete. Recortes, con los
+mismos resultados (vrdetrace en PC: hashes de pantalla, sonido, RAM, SDRAM y framebuffer idénticos en 2600 cuadros):
+- La espera del reproductor PWM (`0600424E-254`, cola llena) acaba la porción del SH-2 al leer la cola llena
+  (`memory.c`, lectura del registro 0x34): antes solo se saltaba si la porción empezaba dentro (13 % del tiempo).
+- Dos bucles de copia del maestro en C dentro del intérprete (`vrde_fast_loop`, `sh2pico.c`): `060051CA` (una imagen
+  al framebuffer) y `06005AF6` (suma de color), comprobando antes que el código es exactamente ese (~20 %).
+Menús 10,6 -> 12,3 cuadros/s en Flycast (`vrrun.sh` imprime `MENUS`: `vr_live.m_frames`/`s_menu`). Lo que queda: el
+rasterizador del maestro que corre en el array de la caché (`C0000000-C00007FF`, ~20 %), el del esclavo (~10 %), la
+capa del 32X en software (`do_loop_pp`/`do_loop_rl`, ~10 %) y la Mega Drive. **Para 60 hace falta un recompilador de
+SH-2 a SH-4** (backend `emit_sh4.c` para el DRC de PicoDrive, como `emit_mips.c`) **y** pintar la capa del 32X en el
+PowerVR: aun con los SH-2 gratis, lo demás son ~35 ms por cuadro. Imagen MD5 ecf6848c…, en la carpeta del usuario,
+sin subir (la .251 no respondía) ni probar en placa.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).

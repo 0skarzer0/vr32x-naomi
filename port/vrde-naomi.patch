@@ -344,8 +344,89 @@ index c965ac6..de35e41 100644
  
  static u32 initialised = 0;
  
+diff --git a/third_party/picodrive/cpu/sh2/mame/sh2pico.c b/third_party/picodrive/cpu/sh2/mame/sh2pico.c
+index 3a7477f..eb61ec9 100644
+--- a/third_party/picodrive/cpu/sh2/mame/sh2pico.c
++++ b/third_party/picodrive/cpu/sh2/mame/sh2pico.c
+@@ -122,6 +122,66 @@ static unsigned int op_refs[0x10000];
+ 
+ #ifndef DRC_CMP
+ 
++// VRDE (NAOMI): two copy loops of Virtua Racing's menus, a fifth of their time on the interpreter, run here in C
++// with the same reads and writes, registers, T bit and cycle count (as the interpreter counts them). Only when the
++// code in memory is exactly the loop; when the slice runs out, it stops at the top of the loop, as the interpreter
++// would after a whole turn.
++//   060051CA: mov.w @r3+,r7 / mov.w r7,@r4 / dt r5 / bf.s 060051CA / add #2,r4  (an image into the frame buffer)
++//   06005AF6: mov.b @r4,r7 / add r3,r7 / mov.b r7,@r4 / add #1,r4 / dt r5 / bf 06005AF6  (a colour offset on it)
++int vrde_fast_loops = 1;
++unsigned int vrde_fast_loop_runs[2];
++static int vrde_fast_loop(SH2 *sh2)
++{
++	UINT32 pc = sh2->pc, top = pc & 0xdfffffff;
++	if (top == 0x060051ca) {
++		if (RW(sh2, pc) != 0x6735 || RW(sh2, pc + 2) != 0x2471 || RW(sh2, pc + 4) != 0x4510 ||
++		    RW(sh2, pc + 6) != 0x8ffb || RW(sh2, pc + 8) != 0x7402 || sh2->icount <= 6)
++			return 0;
++		vrde_fast_loop_runs[0]++;
++		do {
++			UINT32 v = (UINT32)(INT32)(INT16)RW(sh2, sh2->r[3]);
++			sh2->r[3] += 2;
++			sh2->r[7] = v;
++			WW(sh2, sh2->r[4], v);
++			sh2->r[4] += 2;
++			sh2->icount -= 5;
++			if (--sh2->r[5] == 0) {
++				sh2->sr |= T;
++				sh2->pc = pc + 10;
++				break;
++			}
++			sh2->sr &= ~T;
++			sh2->icount -= 1;   // bf.s taken
++		} while (sh2->icount > 6);
++		sh2->no_polling = SH2_NO_POLLING;
++		return 1;
++	}
++	if (top == 0x06005af6) {
++		if (RW(sh2, pc) != 0x6740 || RW(sh2, pc + 2) != 0x373c || RW(sh2, pc + 4) != 0x2470 ||
++		    RW(sh2, pc + 6) != 0x7401 || RW(sh2, pc + 8) != 0x4510 || RW(sh2, pc + 10) != 0x8bf9 ||
++		    sh2->icount <= 8)
++			return 0;
++		vrde_fast_loop_runs[1]++;
++		do {
++			UINT32 v = (UINT32)(INT32)(INT8)RB(sh2, sh2->r[4]) + sh2->r[3];
++			sh2->r[7] = v;
++			WB(sh2, sh2->r[4], v);
++			sh2->r[4] += 1;
++			sh2->icount -= 6;
++			if (--sh2->r[5] == 0) {
++				sh2->sr |= T;
++				sh2->pc = pc + 12;
++				break;
++			}
++			sh2->sr &= ~T;
++			sh2->icount -= 2;   // bf taken
++		} while (sh2->icount > 8);
++		sh2->no_polling = SH2_NO_POLLING;
++		return 1;
++	}
++	return 0;
++}
++
+ int sh2_execute_interpreter(SH2 *sh2, int cycles)
+ {
+ 	UINT32 opcode;
+@@ -153,6 +213,9 @@ int sh2_execute_interpreter(SH2 *sh2, int cycles)
+ 		}
+ 		else
+ 		{
++			if (unlikely((sh2->pc & 0xdfffffff) - 0x060051ca <= 0x06005af6 - 0x060051ca) && vrde_fast_loops &&
++			    vrde_fast_loop(sh2))
++				continue;   // VRDE (NAOMI)
+ 			sh2->ppc = sh2->pc;
+ 			opcode = (UINT32)(UINT16)RW(sh2, sh2->pc);
+ 		}
 diff --git a/third_party/picodrive/pico/32x/32x.c b/third_party/picodrive/pico/32x/32x.c
-index 52b0f7b..cc22896 100644
+index 52b0f7b..2867390 100644
 --- a/third_party/picodrive/pico/32x/32x.c
 +++ b/third_party/picodrive/pico/32x/32x.c
 @@ -1,3 +1,5 @@
@@ -354,7 +435,7 @@ index 52b0f7b..cc22896 100644
  /*
   * PicoDrive
   * (C) notaz, 2009,2010,2013
-@@ -473,9 +475,350 @@ static void p32x_run_events(unsigned int until)
+@@ -473,9 +475,351 @@ static void p32x_run_events(unsigned int until)
        oldest, event_time_next);
  }
  
@@ -686,6 +767,7 @@ index 52b0f7b..cc22896 100644
 +      rom[p[i].rom / 2] = p[i].new_;
 +}
 +
++SH2 *vrde_cur_sh2;
  static void run_sh2(SH2 *sh2, unsigned int m68k_cycles)
  {
    unsigned int cycles, done;
@@ -705,8 +787,18 @@ index 52b0f7b..cc22896 100644
  
    pevt_log_sh2_o(sh2, EVT_RUN_START);
    sh2->state |= SH2_STATE_RUN;
+@@ -483,7 +827,9 @@ static void run_sh2(SH2 *sh2, unsigned int m68k_cycles)
+   elprintf_sh2(sh2, EL_32X, "+run %u %d @%08x",
+     sh2->m68krcycles_done, cycles, sh2->pc);
+ 
++  vrde_cur_sh2 = sh2;   // VRDE (NAOMI): for the profiler (which SH2 the interpreter is running)
+   done = sh2_execute(sh2, cycles);
++  vrde_cur_sh2 = NULL;
+ 
+   sh2->m68krcycles_done += C_SH2_TO_M68K(sh2, done);
+   sh2->state &= ~SH2_STATE_RUN;
 diff --git a/third_party/picodrive/pico/32x/memory.c b/third_party/picodrive/pico/32x/memory.c
-index 3b3342a..d95888b 100644
+index 3b3342a..2c99277 100644
 --- a/third_party/picodrive/pico/32x/memory.c
 +++ b/third_party/picodrive/pico/32x/memory.c
 @@ -385,8 +385,59 @@ out:
@@ -777,6 +869,24 @@ index 3b3342a..d95888b 100644
        }
        return;
      case 0x30:
+@@ -816,7 +868,16 @@ static u32 p32x_sh2reg_read16(u32 a, SH2 *sh2)
+     case 0x3a/2:
+     case 0x3c/2:
+     case 0x3e/2:
+-      return p32x_pwm_read16(a, sh2, sh2_cycles_done_m68k(sh2));
++    {
++      u32 d = p32x_pwm_read16(a, sh2, sh2_cycles_done_m68k(sh2));
++      // VRDE (NAOMI): Virtua Racing's PWM sample player waits for room in the FIFO in a loop (0600424E-254) that
++      // takes a sixth of the menus' time. While the FIFO is full the rest of the slice just passes, as when a slice
++      // starts in it (vrde_idle_loop, 32x.c).
++      extern int vrde_idle_skip;
++      if (vrde_idle_skip && a == 0x34 && (d & P32XP_FULL) && (sh2->ppc & ~0x20000000) == 0x06004250)
++        sh2_burn_cycles(sh2, sh2_cycles_left(sh2));
++      return d;
++    }
+   }
+ 
+   elprintf_sh2(sh2, EL_32X|EL_ANOMALY, 
 diff --git a/third_party/picodrive/pico/pico_int.h b/third_party/picodrive/pico/pico_int.h
 index f838a16..0e36b8f 100644
 --- a/third_party/picodrive/pico/pico_int.h
