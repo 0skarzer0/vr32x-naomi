@@ -14,10 +14,9 @@ Lee `.agy-tasks/_estado.md` (si existe) y dibuja esta tabla con el estado actual
 | Claude | Director / orquestador | (este modelo) |
 | Hera | Arquitectura y planificación | gemini-4-hydrogen-xhigh |
 | Juno | Auditoría y revisión de código | gemini-4-hydrogen-high |
-| Mira | Revisión técnica y segunda opinión | claude-sonnet-4-6 |
-| Nova | Tareas rápidas | gemini-3.8-flash-medium |
+| Mira | Revisión técnica y segunda opinión | gemini-4-hydrogen-xhigh |
+| Nova | Tareas rápidas | gemini-4-hydrogen-low |
 
-Reservas si un modelo se queda sin cuota: `gemini-3.8-flash-high`, `gpt-oss-120b-medium`.
 Los nombres de modelo se comprueban con `agy models`; si alguno no existe, usa el más parecido y avisa.
 Si `$ARGUMENTS` está vacío, termina preguntando: **¿Qué tarea asigno y a quién?**
 
