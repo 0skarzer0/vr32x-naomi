@@ -37,11 +37,13 @@ OBJS := $(patsubst $(VRDE)/%.c,$(BUILD)/vrde/%.o,$(CORE_SOURCES) $(VRDE_SOURCES)
 	$(patsubst $(ZLIB)/%.c,$(BUILD)/zlib/%.o,$(ZLIB_SOURCES)) \
 	$(BUILD)/port/main.o
 
-DEFINES := -DEMU_F68K -D_USE_CZ80 -DEL_LOGMASK=EL_STATUS -DNAOMI_HOST
+# HLE_INTEGER_ONLY: el HLE no calcula los vértices exactos (solo dibujamos los enteros del SH-2)
+DEFINES := -DEMU_F68K -D_USE_CZ80 -DEL_LOGMASK=EL_STATUS -DNAOMI_HOST -DHLE_INTEGER_ONLY
 INC     := -I$(PICO) -I$(VRDE)/src -I$(ZLIB)
 # -O2 de KOS_CFLAGS; el núcleo tiene avisos que no son nuestros
-CORE_CFLAGS := $(KOS_CFLAGS) $(DEFINES) $(INC) -Wno-unused -fno-strict-aliasing -w
-PORT_CFLAGS := $(KOS_CFLAGS) $(DEFINES) $(INC) -Wall -Wno-unused $(VR_CFLAGS)
+# -MMD -MP: cada objeto apunta las cabeceras que incluye ($(BUILD)/**/*.d), y cambiar una lo recompila
+CORE_CFLAGS := $(KOS_CFLAGS) $(DEFINES) $(INC) -Wno-unused -fno-strict-aliasing -w -MMD -MP
+PORT_CFLAGS := $(KOS_CFLAGS) $(DEFINES) $(INC) -Wall -Wno-unused $(VR_CFLAGS) -MMD -MP
 
 all: $(BUILD)/1ST_READ.BIN
 
@@ -63,6 +65,8 @@ $(BUILD)/vr.elf: $(OBJS)
 
 FORCE:
 .PHONY: FORCE
+
+-include $(OBJS:.o=.d)
 
 $(BUILD)/1ST_READ.BIN: $(BUILD)/vr.elf
 	$(OBJCOPY) -O binary -R .stack $< $@

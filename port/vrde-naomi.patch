@@ -44,17 +44,175 @@ index 870ee5d..5fd9293 100644
  	PicoLoopPrepare();
  	set_up_sound();
 diff --git a/src/hle.c b/src/hle.c
-index 1a3cd24..7c0f71d 100644
+index 1a3cd24..a08800e 100644
 --- a/src/hle.c
 +++ b/src/hle.c
-@@ -1890,7 +1890,9 @@ static int build(int command, hle_frame_t *frame)
+@@ -1,3 +1,4 @@
++#include <stddef.h>
+ /* The race's 3D picture from the scene (see hle.h).
+ 
+    This follows the SH2 code of the race command (master SH2 06000CFC) step by step:
+@@ -89,7 +90,7 @@ static void set_scene_long(int offset, uint32_t value)
+ /* A 16-bit word at an SH2 address, where models live: the cartridge ROM, or SDRAM
+    (models copied there from the ROM, and lists inside the scene). PicoDrive keeps both
+    as 16-bit words in host byte order. */
+-static uint16_t sh2_word(uint32_t address)
++static inline __attribute__((always_inline)) uint16_t sh2_word(uint32_t address)
+ {
+ 	address &= ~CACHE_THROUGH;
+ 	if (address >= SDRAM_START && address < SDRAM_START + SDRAM_SIZE) {
+@@ -280,7 +281,9 @@ static void rotate_x(matrix_t *matrix, value_t angle)
+ 		matrix->m[i][1] = (int32_t)(((int64_t)m1 * c + (int64_t)m2 * -s) >> 16);
+ 		matrix->m[i][2] = (int32_t)(((int64_t)m1 * s + (int64_t)m2 * c) >> 16);
+ 	}
++#ifndef HLE_INTEGER_ONLY   /* VRDE (NAOMI): the exact matrices are not needed (nor sin/cos in doubles) */
+ 	rotate_exact(matrix, 1, 2, exact_cosine(angle.f), -exact_sine(angle.f), exact_sine(angle.f));
++#endif
+ }
+ 
+ /* 06002206 */
+@@ -292,7 +295,9 @@ static void rotate_y(matrix_t *matrix, value_t angle)
+ 		matrix->m[i][0] = (int32_t)(((int64_t)m0 * c + (int64_t)m2 * s) >> 16);
+ 		matrix->m[i][2] = (int32_t)(((int64_t)m0 * -s + (int64_t)m2 * c) >> 16);
+ 	}
++#ifndef HLE_INTEGER_ONLY   /* VRDE (NAOMI): the exact matrices are not needed (nor sin/cos in doubles) */
+ 	rotate_exact(matrix, 0, 2, exact_cosine(angle.f), exact_sine(angle.f), -exact_sine(angle.f));
++#endif
+ }
+ 
+ /* 06002248 */
+@@ -304,7 +309,9 @@ static void rotate_z(matrix_t *matrix, value_t angle)
+ 		matrix->m[i][0] = (int32_t)(((int64_t)m0 * c + (int64_t)m1 * -s) >> 16);
+ 		matrix->m[i][1] = (int32_t)(((int64_t)m0 * s + (int64_t)m1 * c) >> 16);
+ 	}
++#ifndef HLE_INTEGER_ONLY   /* VRDE (NAOMI): the exact matrices are not needed (nor sin/cos in doubles) */
+ 	rotate_exact(matrix, 0, 1, exact_cosine(angle.f), -exact_sine(angle.f), exact_sine(angle.f));
++#endif
+ }
+ 
+ static double exact_dot3(const double *a, const double *b)
+@@ -708,7 +715,11 @@ static void sort_track_segments(void)
+ typedef struct {
+ 	int32_t x, y, z;        /* camera space, 16.16 */
+ 	int16_t sx, sy;         /* projected, relative to the screen centre, y up */
++#ifdef HLE_INTEGER_ONLY
++	float fx, fy, fz;       /* VRDE (NAOMI): not computed; floats keep the vertex small (copied per polygon) */
++#else
+ 	double fx, fy, fz;      /* the same exactly, from the matrices' f (FIXED_ONE units) */
++#endif
+ 	float fsx, fsy;
+ } vertex_t;
+ 
+@@ -733,6 +744,9 @@ typedef struct {
+ } buckets_t;
+ 
+ static buckets_t buckets;
++/* VRDE (NAOMI): the buckets used since the last clear (by either SH2), so that only those are cleared */
++static uint16_t buckets_used[ALL_BUCKETS];
++static int buckets_used_count;
+ static hle_polygon_t pool[HLE_MAX_POLYGONS];   /* every polygon the geometry made */
+ static int pool_count;
+ 
+@@ -855,13 +869,17 @@ static void transform_vertices(geometry_t *g, uint32_t *model, int count)
+ 		out->z = dot3(g->matrix.m[2], v) + g->matrix.m[2][3];
+ 		out->x = dot3(g->matrix.m[0], v) + g->matrix.m[0][3];
+ 		out->y = dot3(g->matrix.m[1], v) + g->matrix.m[1][3];
++#ifndef HLE_INTEGER_ONLY
+ 		transform_exact(&g->matrix, v, out);
++#endif
+ 		if (g->near > out->z)
+ 			continue;   /* behind the near plane: keeps its old screen position */
+ 		int32_t scale = divide((int64_t)g->focal << 32, out->z);
+ 		out->sx = (int16_t)multiply_high(scale, out->x);
+ 		out->sy = (int16_t)multiply_high(scale, out->y);
++#ifndef HLE_INTEGER_ONLY
+ 		project_exact(g->focal, out);
++#endif
+ 	}
+ }
+ 
+@@ -968,6 +986,9 @@ static int put_in_bucket(geometry_t *g, int32_t depth, int polygon, int sh2_drew
+ 			return 0;
+ 		int *count = &buckets.count[bucket][g->half];
+ 		int *entries = &buckets.entries[bucket][g->half];
++		if (buckets.entries[bucket][0] == 0 && buckets.entries[bucket][1] == 0 &&
++		    (sh2_drew ? *count < BUCKET_ROOM : *entries - *count < BUCKET_ENTRIES - BUCKET_ROOM))
++			buckets_used[buckets_used_count++] = bucket;   /* VRDE (NAOMI): its first entry follows */
+ 		if (sh2_drew && *count == BUCKET_ROOM)
+ 			continue;
+ 		if (!sh2_drew && *entries - *count == BUCKET_ENTRIES - BUCKET_ROOM)
+@@ -1000,7 +1021,12 @@ static void emit(geometry_t *g, uint16_t header, int vertex_count)
+ {
+ 	int drawn_with = HLE_BOTH_VERTICES;
+ 	if (header & 0x10) {   /* drawn only when facing the camera */
++#ifdef HLE_INTEGER_ONLY
++		/* VRDE (NAOMI): only the SH2's vertices are drawn; the exact ones are not computed */
++		int sh2_facing = faces_camera(g), exact_facing = sh2_facing;
++#else
+ 		int sh2_facing = faces_camera(g), exact_facing = faces_camera_exact(g);
++#endif
+ 		if (!sh2_facing && !exact_facing)
+ 			return;
+ 		if (!sh2_facing)
+@@ -1036,9 +1062,15 @@ static void emit(geometry_t *g, uint16_t header, int vertex_count)
+ 	for (int n = 0; n < vertex_count; n++) {
+ 		polygon->x[n] = slot(g, n)->sx;
+ 		polygon->y[n] = slot(g, n)->sy;
++#ifdef HLE_INTEGER_ONLY
++		polygon->fx[n] = polygon->x[n];
++		polygon->fy[n] = polygon->y[n];
++		polygon->depth[n] = 0;
++#else
+ 		polygon->fx[n] = slot(g, n)->fsx;
+ 		polygon->fy[n] = slot(g, n)->fsy;
+ 		polygon->depth[n] = (float)(slot(g, n)->fz * 16);   /* FIXED_ONE is 16 units of x and z */
++#endif
+ 	}
+ 	if (sh2_drew)
+ 		g->record_address += vertex_count == 4 ? 0x14 : 0x10;
+@@ -1057,6 +1089,7 @@ static void near_point(geometry_t *g, int a, int b, int out)
+ 	o->sx = (int16_t)multiply_high(g->near_scale, x);
+ 	o->sy = (int16_t)multiply_high(g->near_scale, y);
+ 
++#ifndef HLE_INTEGER_ONLY
+ 	/* The same point exactly. The SH2 decided that a and b lie on either side of the
+ 	   near plane, so t is between -1 and 0 (from b towards a). */
+ 	double near = g->near / FIXED_ONE;
+@@ -1066,6 +1099,7 @@ static void near_point(geometry_t *g, int a, int b, int out)
+ 	o->fz = near;
+ 	o->fsx = (float)(g->focal * (vb->fx + (vb->fx - va->fx) * ft) / near);
+ 	o->fsy = (float)(g->focal * (vb->fy + (vb->fy - va->fy) * ft) / near);
++#endif
+ }
+ 
+ /* C00005FE: copies z and the screen position */
+@@ -1325,7 +1359,13 @@ static int32_t track_near(void)
+ /* 060022B0 / 060022BC */
+ static void start_geometry(geometry_t *g, int half)
+ {
++#ifdef HLE_INTEGER_ONLY
++	/* VRDE (NAOMI): not the 1024 vertices (a model's are transformed before its polygons use them) */
++	memset(g, 0, offsetof(geometry_t, vertices));
++	memset(&g->slots, 0, sizeof(*g) - offsetof(geometry_t, slots));
++#else
+ 	memset(g, 0, sizeof(*g));
++#endif
+ 	g->half = half;
+ 	g->focal = (int16_t)scene_word(FOCAL_LENGTH);
+ 	g->vertex_shift = 6;
+@@ -1890,7 +1930,14 @@ static int build(int command, hle_frame_t *frame)
  		if (frame->view_top == -1 || frame->view_top == frame->view_bottom)
  			return 0;
  	}
 -	memset(&buckets, 0, sizeof(buckets));
-+	/* VRDE (NAOMI): only the counts; entry[] is read up to entries[] (the whole of buckets is 870 KB) */
-+	memset(buckets.count, 0, sizeof(buckets.count));
-+	memset(buckets.entries, 0, sizeof(buckets.entries));
++	/* VRDE (NAOMI): only the counts of the buckets used last time; entry[] is read up to entries[] (the whole
++	   of buckets is 870 KB, the counts 51 KB) */
++	for (int i = 0; i < buckets_used_count; i++) {
++		int b = buckets_used[i];
++		buckets.count[b][0] = buckets.count[b][1] = 0;
++		buckets.entries[b][0] = buckets.entries[b][1] = 0;
++	}
++	buckets_used_count = 0;
  	pool_count = 0;
  
  	memset(record_extra, 0, sizeof(record_extra));
@@ -187,7 +345,7 @@ index c965ac6..de35e41 100644
  static u32 initialised = 0;
  
 diff --git a/third_party/picodrive/pico/32x/32x.c b/third_party/picodrive/pico/32x/32x.c
-index 52b0f7b..d76f5fc 100644
+index 52b0f7b..cc22896 100644
 --- a/third_party/picodrive/pico/32x/32x.c
 +++ b/third_party/picodrive/pico/32x/32x.c
 @@ -1,3 +1,5 @@
@@ -196,7 +354,7 @@ index 52b0f7b..d76f5fc 100644
  /*
   * PicoDrive
   * (C) notaz, 2009,2010,2013
-@@ -473,9 +475,310 @@ static void p32x_run_events(unsigned int until)
+@@ -473,9 +475,350 @@ static void p32x_run_events(unsigned int until)
        oldest, event_time_next);
  }
  
@@ -245,19 +403,63 @@ index 52b0f7b..d76f5fc 100644
 +static void hud_runs_from(SH2 *sh2, u32 src, u32 dst, int rows, int stride);
 +int vrde_hud_c = 1;    // types 1 and 9 in C (0: everything on the interpreter, to compare)
 +
-+// What the master's writes would do, through the same memory handlers, seen by the hook as well
++// Which bytes of the frame buffer the HUD wrote this time (nonzero ones; in the overwrite area 0 bytes are not
++// written), and on which of the 3D's lines (line y starts at byte 0x4000 + 0x200 y): the front end lays those
++// pixels over the HLE's 3D and clears both before each run (main.c)
++u8 vrde_hud_mask[0x20000];
++u8 vrde_hud_rows[256];
++
++static void hud_mark(u32 a, u32 value, int size)
++{
++  int overwrite, i;
++  a &= ~0x20000000;
++  if (a < 0x04000000 || a >= 0x04040000)
++    return;
++  overwrite = a >= 0x04020000;
++  for (i = 0; i < size; i++) {
++    u32 byte = (value >> (8 * (size - 1 - i))) & 0xff, off = (a + i) & 0x1ffff;
++    if (overwrite && byte == 0)
++      continue;
++    vrde_hud_mask[off] = byte != 0;
++    if (off >= 0x4000 && off < 0x4000 + 0x200 * 224)
++      vrde_hud_rows[(off - 0x4000) >> 9] = 1;
++  }
++}
++
++// the interpreter's accesses while it runs a HUD routine
++static void hud_hook(int is_slave, unsigned int pc, unsigned int a, unsigned int value, int size, int is_write)
++{
++  if (is_write)
++    hud_mark(a, value, size);
++}
++
++// What the master's writes to the frame buffer do (sh2_write8_dram / sh2_write16_dramN in memory.c: a byte is
++// written only if not 0; 16 bits keep the old byte for a 0 byte in the overwrite area), straight into the frame
++// buffer being drawn
 +static void hud_w8(SH2 *sh2, u32 a, u32 d)
 +{
-+  if (vrde_hud_access_hook)
-+    vrde_hud_access_hook(0, 0, a, d & 0xff, 1, 1);
-+  p32x_sh2_write8(a, d, sh2);
++  hud_mark(a, d & 0xff, 1);
++  if (d & 0xff)
++    ((u8 *)sh2->p_dram)[MEM_BE2(a & 0x1ffff)] = d;
++}
++
++static void hud_w16(SH2 *sh2, u32 a, u32 d)
++{
++  u16 *pd = &((u16 *)sh2->p_dram)[(a & 0x1ffff) / 2];
++  d &= 0xffff;
++  if (a & 0x20000) {
++    u16 v = *pd;
++    if (!(d & 0x00ff)) d |= v & 0x00ff;
++    if (!(d & 0xff00)) d |= v & 0xff00;
++  }
++  *pd = d;
 +}
 +
 +static void hud_w32(SH2 *sh2, u32 a, u32 d)
 +{
-+  if (vrde_hud_access_hook)
-+    vrde_hud_access_hook(0, 0, a, d, 4, 1);
-+  p32x_sh2_write32(a, d, sh2);
++  hud_mark(a, d, 4);
++  hud_w16(sh2, a, d >> 16);
++  hud_w16(sh2, a + 2, d);
 +}
 +
 +// Digits. A glyph is 8 bytes wide, 8 rows (06003ED0: code * 64 into the font) or 16 rows (06003F2E: code * 128),
@@ -406,7 +608,7 @@ index 52b0f7b..d76f5fc 100644
 +  sh2->delay = 0;
 +  sh2->state &= ~(SH2_STATE_CPOLL | SH2_STATE_VPOLL | SH2_STATE_RPOLL | SH2_STATE_SLEEP);
 +  sh2->state |= SH2_STATE_RUN;
-+  vrde_sh2_access_hook = vrde_hud_access_hook;
++  vrde_sh2_access_hook = hud_hook;
 +  for (i = 0; i < 1000; i++) {        // at most 1000 x 200 cycles
 +    sh2_execute(sh2, 200);
 +    vrde_hud_cycles += 200;
@@ -433,10 +635,6 @@ index 52b0f7b..d76f5fc 100644
 +
 +  saved = *sh2;
 +  vrde_hud_cycles = 0;
-+  // first, as both SH2s do at the start of the command (060044F6, 100 + 92 lines), the 3D's lines 16-207 of the
-+  // frame buffer being drawn to colour 0, so that the Mega Drive picture shows where the 3D does not; the lines
-+  // above and below keep what the game left there (black with priority in a race)
-+  memset((u16 *)sh2->p_dram + 0x2000 + 0x100 * 16, 0, 0x100 * (208 - 16) * 2);
 +  for (n = 0; n < entries; n++) {
 +    u32 entry = 0x0600c800 + 16 * n;
 +    int type = p32x_sh2_read8(entry, sh2) & 0xff;
@@ -579,3 +777,49 @@ index 3b3342a..d95888b 100644
        }
        return;
      case 0x30:
+diff --git a/third_party/picodrive/pico/pico_int.h b/third_party/picodrive/pico/pico_int.h
+index f838a16..0e36b8f 100644
+--- a/third_party/picodrive/pico/pico_int.h
++++ b/third_party/picodrive/pico/pico_int.h
+@@ -179,7 +179,8 @@ extern struct DrZ80 drZ80;
+ #elif defined(_USE_CZ80)
+ #include <cpu/cz80/cz80.h>
+ 
+-#define z80_run(cycles)    Cz80_Exec(&CZ80, cycles)
++int vrde_z80_run(int cycles);   // VRDE (NAOMI): Cz80_Exec with the sound driver's wait skipped (z80if.c)
++#define z80_run(cycles)    vrde_z80_run(cycles)
+ #define z80_run_nr(cycles) Cz80_Exec(&CZ80, cycles)
+ #define z80_int()          Cz80_Set_IRQ(&CZ80, 0, HOLD_LINE)
+ #define z80_int_assert(a)  Cz80_Set_IRQ(&CZ80, 0, (a) ? ASSERT_LINE : CLEAR_LINE)
+diff --git a/third_party/picodrive/pico/z80if.c b/third_party/picodrive/pico/z80if.c
+index b730bfa..bbdb0aa 100644
+--- a/third_party/picodrive/pico/z80if.c
++++ b/third_party/picodrive/pico/z80if.c
+@@ -304,3 +304,27 @@ void z80_debug(char *dstr)
+ }
+ 
+ // vim:ts=2:sw=2:expandtab
++
++// VRDE (NAOMI): Virtua Racing's sound driver waits for the 68000's next command in a loop at 0029 (ld a,(0FFE);
++// or a; jp z,0029): a third of the Z80's time in a race. While it is there with 0FFE still 0 and no interrupt
++// pending, the slice just passes; anything else runs as it is. The code is checked first, so another game or
++// driver is not affected.
++int vrde_z80_idle_skip = 1, vrde_z80_skipped;
++int vrde_z80_run(int cycles)
++{
++#ifdef _USE_CZ80
++  if (vrde_z80_idle_skip) {
++    unsigned pc = Cz80_Get_Reg(&CZ80, CZ80_PC);
++    const u8 *z = PicoMem.zram;
++    if (pc >= 0x29 && pc <= 0x2f && z[0xffe] == 0 && CZ80.IRQState == 0 &&
++        z[0x29] == 0x3a && z[0x2a] == 0xfe && z[0x2b] == 0x0f && z[0x2c] == 0xb7 &&
++        z[0x2d] == 0xca && z[0x2e] == 0x29 && z[0x2f] == 0x00) {
++      vrde_z80_skipped++;
++      return cycles;
++    }
++  }
++  return Cz80_Exec(&CZ80, cycles);
++#else
++  return cycles;
++#endif
++}

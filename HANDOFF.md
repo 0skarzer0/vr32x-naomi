@@ -49,6 +49,21 @@ Mega Drive (el suelo verde) en las líneas 208-223, porque se apagaba la capa de
 en cada orden (`060044F6`, maestro y esclavo). Ahora `vrde_run_hud` borra esas líneas como el juego y PicoDrive
 compone las dos capas; el HLE va encima dentro de la vista. Imagen subida a la .251 (con contador).
 
+**Rendimiento, segunda tanda (2026-12-01, medido en Flycast, media de toda la carrera con `VR_AUTOPAD`):** de
+18,1 a 15,9 ms por cuadro. Lo hecho, cada cosa comprobada en PC sin cambios en las imágenes del HLE ni en el juego:
+- HLE sin cálculo exacto (`-DHLE_INTEGER_ONLY` en `port/Makefile`): sin vértices ni matrices en doble precisión
+  (ni `sin`/`cos`), vértice de 36 bytes, `sh2_word` en línea, y sin borrar las 1024 posiciones de vértice ni las 3201
+  cubetas en cada escena (solo las usadas): 8,9 → 7,0 ms por escena.
+- HUD: escritura directa al framebuffer con las reglas de PicoDrive y máscara en el núcleo (`vrde_hud_mask`); la
+  imagen se monta de 4 en 4 píxeles y las franjas solo cuando cambian; la capa del 32X vuelve a estar apagada (la
+  composición de PicoDrive, `do_loop_pp`, costaba un 11 %) y las franjas se componen en la textura del HUD.
+- Vértices al PowerVR con `pvr_dr` (sin la copia de `pvr_prim`); sprites sin `POPT_ACC_SPRITES`.
+- Z80: el bucle de espera de órdenes del programa de sonido (`0029`: `ld a,(0FFE)`) salta el tiempo (37 % del Z80).
+- Mega Drive solo con el plano B en carrera y demo (plano A y sprites no se ven: mismas pantallas en 9000 cuadros).
+- `port/Makefile` con `-MMD -MP`: antes, cambiar una cabecera no recompilaba (un cambio de `pico_int.h` no entró).
+Imagen subida a la .251 (MD5 9014b46c…, con contador), sin probar en placa. `vr_live` en `0x8c0f5be0`; las sumas
+de toda la carrera (`s_core`…`s_video`, entre `r_frames`) dan la media.
+
 **Pendiente, por orden:** (1) **probarla en placa** y medir (`vr_live` con `pk.py`, dirección con `sh-elf-nm`):
 cuántas veces más lenta que Flycast; (2) **rendimiento**: lo grande es PicoDrive (68000 FAME en C, Z80, FM, VDP,
 ~11 ms en Flycast); idea: el FAME en ensamblador del SH-4 de Gens4All (API distinta: trabajo largo); (3) los menús

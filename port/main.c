@@ -42,7 +42,9 @@ struct vr_live {
 	/* en carrera (SH-2 parados), medias de 64 cuadros en µs: emulación, HUD (rutina + imagen), HLE y subidas,
 	 * espera al PowerVR (tiempo libre) y envío al PowerVR */
 	uint32_t r_core, r_hud, r_post, r_wait, r_video, r_frames;
-	uint32_t hle_us_total, hle_builds;   /* hle_on_dreq_write (construye la lista del HLE): total y cuántas */
+	uint32_t hle_us_total, hle_builds;
+	/* las mismas partes sumadas en toda la carrera (µs), para comparar versiones: dividir por r_frames */
+	uint32_t s_core, s_hud, s_post, s_wait, s_video;
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
@@ -149,73 +151,90 @@ static void audio_push(const int16_t *samples, int frames)
 static pvr_ptr_t screen_tex, hud_tex;
 static float sx, sy;
 
-/* ---- el HUD de carrera ----
- * Lo pinta la rutina del propio maestro (vrde_run_hud, pico/32x/32x.c) en el framebuffer del 32X; este gancho apunta
- * qué bytes escribe y en qué líneas de la vista 3D (la línea y empieza en el byte 0x4000 + 0x200 y). Tras cada pasada
- * se monta su imagen (ARGB1555, transparente donde no escribió) y se sube con la imagen del HLE a la que pertenece. */
+/* ---- el HUD de carrera y las franjas ----
+ * El HUD lo pinta la rutina del propio maestro (vrde_run_hud, pico/32x/32x.c) en el framebuffer del 32X, y el núcleo
+ * apunta qué bytes escribió (vrde_hud_mask) y en qué líneas de la vista 3D (vrde_hud_rows; la línea y empieza en el
+ * byte 0x4000 + 0x200 y). Tras cada pasada se monta su imagen (ARGB1555, transparente donde no escribió) y se sube
+ * con la imagen del HLE a la que pertenece. Las líneas de fuera de la vista (0-15 y 208-223: en carrera, negras con
+ * prioridad, con POSITION, SPEED...) se componen enteras desde el framebuffer, por su tabla de líneas: opaco lo que
+ * tiene prioridad sobre la Mega Drive o lo escribió el HUD. PicoDrive no pinta la capa del 32X con los SH-2 parados. */
 #define FB_LINE(y) (0x4000 + 0x200 * (y))
-static uint8_t hud_mask[0x20000];
-static uint8_t hud_rows[256];
+#define VIEW_TOP    16
+#define VIEW_BOTTOM 207
+extern uint8_t vrde_hud_mask[0x20000];
+extern uint8_t vrde_hud_rows[256];
 static uint16_t hud_image[224][320] __attribute__((aligned(32)));
-static uint8_t hud_image_rows[224];
+static uint8_t hud_image_rows[224], hud_dirty[224];
 static int hud_ready, hud_shown;
 extern int vrde_hud_runs;
-extern void (*vrde_hud_access_hook)(int is_slave, unsigned int pc, unsigned int address, unsigned int value,
-	int size, int is_write);
-
-static void hud_access(int is_slave, unsigned int pc, unsigned int address, unsigned int value, int size,
-	int is_write)
-{
-	(void) is_slave;
-	(void) pc;
-	address &= ~0x20000000;
-	if (!is_write || address < 0x04000000 || address >= 0x04040000)
-		return;
-	int overwrite = address >= 0x04020000;   /* la misma memoria, pero los bytes 0 no se escriben */
-	for (int i = 0; i < size; i++) {
-		unsigned byte = (value >> (8 * (size - 1 - i))) & 0xFF, off = (address + i) & 0x1FFFF;
-		if (overwrite && byte == 0)
-			continue;
-		hud_mask[off] = byte != 0;
-		if (off >= FB_LINE(0) && off < FB_LINE(224))
-			hud_rows[(off - FB_LINE(0)) / 0x200] = 1;
-	}
-}
 
 static void hud_clear(void)
 {
 	for (int y = 0; y < 224; y++)
-		if (hud_rows[y]) {
-			memset(&hud_mask[FB_LINE(y)], 0, 0x200);
-			hud_rows[y] = 0;
+		if (vrde_hud_rows[y]) {
+			memset(&vrde_hud_mask[FB_LINE(y)], 0, 0x200);
+			vrde_hud_rows[y] = 0;
 		}
 }
 
-/* la imagen del HUD desde el framebuffer que acaba de escribir el maestro */
+static uint16_t argb1555(uint16_t p)   /* de BGR555 del 32X */
+{
+	return 0x8000 | (p & 31) << 10 | ((p >> 5) & 31) << 5 | ((p >> 10) & 31);
+}
+
+/* la imagen del HUD y de las franjas desde el framebuffer que acaba de escribir el maestro */
 static void hud_compose(void)
 {
 	const uint16_t *dram = Pico32xMem->dram[msh2.p_dram == Pico32xMem->dram[1]];
 	const uint16_t *pal = Pico32xMem->pal;
+	int lines = core_visible_lines < 224 ? core_visible_lines : 224;
 
-	for (int y = 0; y < 224; y++) {
-		if (!hud_rows[y]) {
+	static int border_age = 1000;
+	int borders = ++border_age >= 20;
+
+	if (borders)
+		border_age = 0;
+	for (int y = 0; y < lines; y++) {
+		if (y < VIEW_TOP || y > VIEW_BOTTOM) {
+			if (!borders && !vrde_hud_rows[y])
+				continue;   /* lo que dejó el juego no cambia; el HUD que escribe aquí, sí */
+			unsigned start = dram[y] * 2u;   /* la tabla de líneas, en palabras */
+			for (int x = 0; x < 320; x++) {
+				unsigned off = (start + x) & 0x1FFFF;
+				uint16_t w = dram[off >> 1];
+				uint16_t pc = pal[(off & 1) ? (w & 0xFF) : (w >> 8)];
+				hud_image[y][x] = (pc & 0x8000) || vrde_hud_mask[off] ? argb1555(pc) : 0;
+			}
+			hud_image_rows[y] = 1;
+			hud_dirty[y] = 1;
+			continue;
+		}
+		if (!vrde_hud_rows[y]) {
 			if (hud_image_rows[y]) {
 				memset(hud_image[y], 0, sizeof(hud_image[y]));
 				hud_image_rows[y] = 0;
+				hud_dirty[y] = 1;
 			}
 			continue;
 		}
-		for (int x = 0; x < 320; x++) {
-			unsigned off = FB_LINE(y) + x;
-			uint16_t c = 0;
-			if (hud_mask[off]) {
-				uint16_t w = dram[off >> 1];
-				uint16_t p = pal[(off & 1) ? (w & 0xFF) : (w >> 8)];
-				c = 0x8000 | (p & 31) << 10 | ((p >> 5) & 31) << 5 | ((p >> 10) & 31);
+		const uint32_t *mask4 = (const uint32_t *) &vrde_hud_mask[FB_LINE(y)];
+		for (int x = 0; x < 320; x += 4) {
+			if (mask4[x >> 2] == 0) {   /* 4 píxeles sin HUD */
+				*(uint64_t *) &hud_image[y][x] = 0;
+				continue;
 			}
-			hud_image[y][x] = c;
+			for (int k = x; k < x + 4; k++) {
+				unsigned off = FB_LINE(y) + k;
+				uint16_t c = 0;
+				if (vrde_hud_mask[off]) {
+					uint16_t w = dram[off >> 1];
+					c = argb1555(pal[(off & 1) ? (w & 0xFF) : (w >> 8)]);
+				}
+				hud_image[y][k] = c;
+			}
 		}
 		hud_image_rows[y] = 1;
+		hud_dirty[y] = 1;
 	}
 	hud_ready = 1;
 }
@@ -223,7 +242,10 @@ static void hud_compose(void)
 static void hud_upload(void)
 {
 	for (int y = 0; y < 224; y++)
-		sq_cpy((uint16_t *) hud_tex + y * 512, hud_image[y], sizeof(hud_image[y]));
+		if (hud_dirty[y]) {
+			sq_cpy((uint16_t *) hud_tex + y * 512, hud_image[y], sizeof(hud_image[y]));
+			hud_dirty[y] = 0;
+		}
 	hud_shown = 1;
 }
 
@@ -240,7 +262,7 @@ static void hud_quad(void)
 	pvr_prim(&hdr, sizeof(hdr));
 	v.argb = 0xFFFFFFFF;
 	v.oargb = 0;
-	v.z = 300000.0f;
+	v.z = 120000.0f;   /* por encima del 3D y de las franjas (100000), por debajo del contador */
 	v.flags = PVR_CMD_VERTEX;
 	v.x = 0;   v.y = 0;   v.u = 0;  v.v = 0;  pvr_prim(&v, sizeof(v));
 	v.x = 640; v.y = 0;   v.u = u1; v.v = 0;  pvr_prim(&v, sizeof(v));
@@ -306,22 +328,27 @@ static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
 	cxt.gen.culling = PVR_CULLING_NONE;
 	pvr_poly_compile(&hdr, &cxt);
 	pvr_prim(&hdr, sizeof(hdr));
-	v.oargb = 0;
-	v.u = v.v = 0;
+	(void) v;
 	for (int i = 0; i < frame->count; i++) {
 		const hle_polygon_t *p = &frame->polygons[i];
 		int n = p->vertex_count, order[4] = { 1, 2, 0, 3 };   /* abanico 0-1-2, 0-2-3 como tira 1-2-0-3 */
 
 		if (((p->colour & 2) != 0) != dithered || p->drawn_with == HLE_EXACT_VERTICES_ONLY || n < 3)
 			continue;
-		v.argb = x32_argb(p->colour >> 8, dithered ? 0x80 : 0xFF);
-		v.z = 2.0f + i;
+		uint32_t argb = x32_argb(p->colour >> 8, dithered ? 0x80 : 0xFF);
+		float z = 2.0f + i;
 		for (int k = 0; k < n; k++) {
+			/* directo a las store queues (pvr_dr), sin la copia de pvr_prim */
+			pvr_vertex_t *d = pvr_dr_target();
 			int c = order[k];
-			v.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-			v.x = (160 + p->x[c] + 0.5f) * sx;
-			v.y = (112 - p->y[c] + 0.5f) * sy;
-			pvr_prim(&v, sizeof(v));
+			d->flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+			d->x = (160 + p->x[c] + 0.5f) * sx;
+			d->y = (112 - p->y[c] + 0.5f) * sy;
+			d->z = z;
+			d->u = d->v = 0;
+			d->argb = argb;
+			d->oargb = 0;
+			pvr_dr_commit(d);
 		}
 	}
 }
@@ -522,11 +549,11 @@ int main(int argc, char **argv)
 			thd_sleep(1000);
 	}
 	analog_install();
+	PicoIn.opt &= ~POPT_ACC_SPRITES;   /* sprites de Mega Drive sin el modo preciso (más rápido; el juego no lo necesita) */
 	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
 	vrde_sh2_off_enable = 1;
 	vrde_comm_write_hook = on_comm_write;
 	vrde_dreq_write_hook = on_dreq_write;
-	vrde_hud_access_hook = hud_access;
 	vr_live.stage = 3;
 	audio_init();
 	vr_live.stage = 4;
@@ -540,12 +567,16 @@ int main(int argc, char **argv)
 
 		vr_live.buttons = buttons;
 		t0 = timer_us_gettime64();
-		/* Con los SH-2 parados, PicoDrive sigue componiendo Mega Drive y 32X: el framebuffer tiene las líneas de la
-		 * vista 3D borradas a 0 (vrde_run_hud, como hace el juego), las franjas de arriba y abajo que dejó el juego
-		 * (negras con prioridad en carrera) y el HUD; el 3D lo pone el HLE encima. Solo pinta en el cuadro en que el
-		 * 32X empieza a mostrar una imagen nueva (20 por segundo en carrera): así todo cambia a la vez y se ahorran
-		 * dos de cada tres cuadros de dibujo. */
+		/* Con los SH-2 parados, PicoDrive pinta solo la capa de Mega Drive (la del 32X la componemos nosotros: el 3D
+		 * del HLE, el HUD y las franjas, hud_compose), y solo en el cuadro en que el 32X empieza a mostrar una imagen
+		 * nueva (20 por segundo en carrera): así todo cambia a la vez y se ahorran dos de cada tres cuadros. */
 		PicoIn.skipFrame = vrde_sh2_off ? !md_render_next : 0;
+		/* y de la Mega Drive solo el plano B (el cielo): el plano A y los sprites no se ven en carrera ni en la demo
+		 * (comprobado en PC en 9000 cuadros: las mismas pantallas sin ellos) */
+		if (vrde_sh2_off)
+			Pico.video.debug_p |= PVD_KILL_32X | PVD_KILL_A | PVD_KILL_S_LO | PVD_KILL_S_HI;
+		else
+			Pico.video.debug_p &= ~(PVD_KILL_32X | PVD_KILL_A | PVD_KILL_S_LO | PVD_KILL_S_HI);
 		core_run_frame(buttons);
 		uint64_t tc = timer_us_gettime64(), th;
 		{
@@ -578,6 +609,11 @@ int main(int argc, char **argv)
 			EMA(r_post, t1 - th);
 			EMA(r_wait, tw - t2);
 			EMA(r_video, t3 - tw);
+			vr_live.s_core += (uint32_t) (tc - t0);
+			vr_live.s_hud += (uint32_t) (th - tc);
+			vr_live.s_post += (uint32_t) (t1 - th);
+			vr_live.s_wait += (uint32_t) (tw - t2);
+			vr_live.s_video += (uint32_t) (t3 - tw);
 			vr_live.r_frames++;
 		}
 
