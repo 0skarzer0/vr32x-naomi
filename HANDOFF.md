@@ -183,7 +183,16 @@ la de Model 1, que es otro chip, YMW258, y otras pistas).
 acelerador = B, freno = A (analógicos en carrera por `analog.c`; también como botones por encima de 64 para los
 menús), START = START (al soltar), START con el acelerador pisado = C (vista). El mapa manda START+acelerador como Y
 y no manda los pedales con START pulsado: `pad_read` convierte Y en C y sigue con el último valor de los pedales.
-Imagen MD5 41aec0a5… en la .251 y lanzada; **sin probar en placa**.
+Imagen MD5 41aec0a5…. **En placa (usuario):** START+acelerador no cambiaba la vista. Causa: con el pad de 6
+botones que emula PicoDrive el juego pone `$C314 = 1` (bit 0 de `$C818`, ROM 0x4B06) y elige la vista directa por
+botón lógico (ROM 0xB7A4): X = vista 0, **C = 1** (la de salida: no cambiaba nada), Y = 2, Z = 3; solo con un pad de 3
+botones C las pasa en ciclo (0xB802). Botones lógicos: tabla física -> lógica en `$FE82` (de Opciones; por defecto
+B = gas 4, A = freno 6, abajo/arriba = marchas 1/0, C = 10, X = 5, Y = 9, Z = 8), mantenidos/pulsados en
+`$C970`/`$C972`, vista en `$C048`. Ahora `pad_read` hace el ciclo: cada START+acelerador lee `$C048` y pulsa el botón
+de la vista siguiente. Comprobado en Flycast con `VR_CFLAGS="-DVR_AUTOPAD -DVR_AUTOVIEW"` (`vr_viewlog`: C llega como
+lógico $400 y deja la vista 1; Y la pasa a 2). Ojo: con el piloto automático Flycast solo llega al cuadro ~3700 en
+100 s. **Menús:** acelerador = A (entrar), freno = B (volver), a petición del usuario; en carrera (`vrde_sh2_off`)
+acelerador = B, freno = A. Imagen MD5 6abfd29f… en la .251 y lanzada; **sin probar en placa**.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,

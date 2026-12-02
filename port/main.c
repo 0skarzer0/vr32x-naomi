@@ -892,6 +892,9 @@ static void video_frame(const hle_frame_t *frame)
  * gatillo L, palanca = B/A, START; con START pulsado, palanca = arriba/abajo, freno = X, acelerador = Y.
  * El juego: B acelera, A frena, X/Y/Z cambian la cámara, la cruceta mueve los menús. El volante y los pedales van
  * además en analógico (analog.c), como en el PC. */
+#ifdef VR_AUTOVIEW
+uint32_t vr_viewlog[128];
+#endif
 #ifdef VR_AUTOPAD
 /* piloto automático para pruebas (VR_CFLAGS=-DVR_AUTOPAD): botones por cuadro emulado, como el guion de vrdetrace;
  * START por los menús y luego acelerar (B) con algún giro */
@@ -901,7 +904,15 @@ static uint16_t autopad(uint32_t frame)
 		{ 500, 506, 1 << GBTN_START }, { 900, 906, 1 << GBTN_START }, { 1100, 1106, 1 << GBTN_START },
 		{ 1200, 1206, 1 << GBTN_START },
 		{ 1700, 2000, 1 << GBTN_B }, { 2000, 2040, 1 << GBTN_B | 1 << GBTN_LEFT }, { 2040, 2400, 1 << GBTN_B },
-		{ 2400, 2450, 1 << GBTN_B | 1 << GBTN_RIGHT }, { 2450, 0xFFFFFFFF, 1 << GBTN_B },
+		{ 2400, 2450, 1 << GBTN_B | 1 << GBTN_RIGHT }, { 2450, 2700, 1 << GBTN_B },
+#ifdef VR_AUTOVIEW
+		/* prueba del cambio de vista: C y luego Y, con el acelerador pisado */
+		{ 2700, 2710, 1 << GBTN_B | 1 << GBTN_C }, { 2710, 3000, 1 << GBTN_B },
+		{ 3000, 3010, 1 << GBTN_B | 1 << GBTN_C }, { 3010, 3300, 1 << GBTN_B },
+		{ 3300, 3310, 1 << GBTN_B | 1 << GBTN_Y }, { 3310, 0xFFFFFFFF, 1 << GBTN_B },
+#else
+		{ 2700, 0xFFFFFFFF, 1 << GBTN_B },
+#endif
 	};
 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
 		if (frame >= steps[i].from && frame < steps[i].to)
@@ -924,9 +935,16 @@ static uint16_t pad_read(void)
 	/* el mueble como un mando de Mega Drive de 3 botones (el esquema del usuario, 2026-12-02), con el mapa "wheelud"
 	 * del residente (dc2naomi): volante = izquierda/derecha (analógico, y la cruceta en los topes para los menús),
 	 * palanca = arriba/abajo (marchas), acelerador = B y freno = A (analógicos en carrera: gatillos R/L), START = START
-	 * (al soltarlo), START con el acelerador pisado = C (cambio de vista). El residente manda START+acelerador como Y
-	 * y START+freno como X, y mientras START está pulsado no manda los pedales: aquí se sigue con lo último que
-	 * marcaban, para no soltar el acelerador al cambiar de vista. START + palanca = B/A (del mapa; no estorba). */
+	 * (al soltarlo), START con el acelerador pisado = siguiente vista. En los menús, al revés: acelerador = A (entrar),
+	 * freno = B (volver). El residente manda START+acelerador como Y y START+freno como X, y mientras START está
+	 * pulsado no manda los pedales: aquí se sigue con lo último que marcaban, para no soltar el acelerador al cambiar
+	 * de vista. START + palanca = B/A (del mapa; no estorba).
+	 * Las vistas: con el pad de 6 botones que emula PicoDrive el juego las elige directas por botón lógico ($C314 = 1:
+	 * X = vista 0, C = 1, Y = 2, Z = 3; ROM 0xB7A4, tabla de botones en $FE82); solo con uno de 3 botones C las pasa
+	 * en ciclo. Así que cada START+acelerador mira la vista actual ($C048) y pulsa la de la siguiente. */
+	static const uint8_t view_button[4] = { GBTN_X, GBTN_C, GBTN_Y, GBTN_Z };
+	static int view_held = -1;
+	int race = vrde_sh2_off;
 	gas = st->rtrig;
 	brake = st->ltrig;
 	if (st->buttons & CONT_Y) gas = last_gas;     /* (Y y X solo llegan con START pulsado) */
@@ -935,7 +953,12 @@ static uint16_t pad_read(void)
 	last_brake = brake;
 	if (st->buttons & CONT_A) b |= 1 << GBTN_A;
 	if (st->buttons & CONT_B) b |= 1 << GBTN_B;
-	if (st->buttons & CONT_Y) b |= 1 << GBTN_C;
+	if (st->buttons & CONT_Y) {
+		if (view_held < 0)
+			view_held = view_button[((PicoMem.ram[0xc048 ^ 1] << 8 | PicoMem.ram[0xc049 ^ 1]) + 1) & 3];
+		b |= 1 << view_held;
+	} else
+		view_held = -1;
 	if (st->buttons & CONT_C) b |= 1 << GBTN_C;
 	if (st->buttons & CONT_Z) b |= 1 << GBTN_Z;
 	if (st->buttons & CONT_START) b |= 1 << GBTN_START;
@@ -943,8 +966,8 @@ static uint16_t pad_read(void)
 	if (st->buttons & CONT_DPAD_DOWN) b |= 1 << GBTN_DOWN;
 	if (st->buttons & CONT_DPAD_LEFT) b |= 1 << GBTN_LEFT;
 	if (st->buttons & CONT_DPAD_RIGHT) b |= 1 << GBTN_RIGHT;
-	if (gas > 64) b |= 1 << GBTN_B;           /* también como botones: los menús */
-	if (brake > 64) b |= 1 << GBTN_A;
+	if (gas > 64) b |= 1 << (race ? GBTN_B : GBTN_A);     /* también como botones (en los menús, A/B al revés) */
+	if (brake > 64) b |= 1 << (race ? GBTN_A : GBTN_B);
 	vr_live.joyx = (uint32_t) st->joyx;
 	vr_live.rtrig = gas;
 	vr_live.ltrig = brake;
@@ -1050,6 +1073,9 @@ int main(int argc, char **argv)
 #endif
 	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
 	vrde_sh2_off_enable = 1;
+#ifdef VR_SH2_ON
+	vrde_sh2_off_enable = 0;   /* prueba: la carrera con los SH-2 */
+#endif
 	vrde_comm_write_hook = on_comm_write;
 #ifdef VR_Z80LOG
 	vrde_zram_hook = on_zram_write;
@@ -1126,6 +1152,17 @@ int main(int argc, char **argv)
 		music_scan_frame();
 #endif
 		mus_pause = mus_n && PicoMem.ram[0x8507 ^ 1];   /* el driver en pausa ($FF8507) */
+#ifdef VR_AUTOVIEW
+		{   /* prueba de vistas: cada 100 cuadros, la vista ($C048) y los botones lógicos pulsados ($C972) */
+			extern uint32_t vr_viewlog[128];
+			static uint32_t acc;
+			acc |= PicoMem.ram[0xc972 ^ 1] << 8 | PicoMem.ram[0xc973 ^ 1];
+			if (vr_live.frames % 100 == 0) {
+				vr_viewlog[(vr_live.frames / 100) & 127] = vr_live.frames << 16 | PicoMem.ram[0xc049 ^ 1] << 12 | (acc & 0xfff);
+				acc = 0;
+			}
+		}
+#endif
 		core_run_frame(buttons);
 		uint64_t tc = timer_us_gettime64(), th;
 		{
