@@ -251,6 +251,11 @@ Ver `tools/scan_rom.py` y docs/diseno.md: código SH-2 en ROM `0x20000` (48 KB) 
 
 ## Siguientes pasos
 
+**Versión 1.0 (2026-12-02, decisión del usuario):** se deja así. Probado en placa: carrera a 60, música, mandos,
+vistas y partículas. Pendiente si se retoma: la demo baja a 50-57 con muchos coches o escenario complejo (al jugar,
+lo mismo en esas situaciones, p. ej. la salida). Idea: el HLE monta la escena (~7 ms en Flycast) siempre en el mismo
+de cada 3 cuadros; repartir ese trabajo entre los tres quitaría el pico. Medir antes en placa (`r_*` de `vr_live`).
+
 Con el camino nuevo (HLE): ver "Lo que falta" en docs/experimento-sh2off.md. Los pasos de abajo son del camino del
 recompilador, aparcado.
 
