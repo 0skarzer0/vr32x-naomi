@@ -224,8 +224,8 @@ columnas 11-85, abajo 178-200, marca del mapa ~105-118 columnas 250-266. La aguj
 `hud_anchor` < 0) sube en `hle_polygons`. Cámara: `hle_camera_scale` (parche en hle.c, `camera_position`) escala el
 desplazamiento de la cámara respecto al coche; 240/256 (`VR_CAMERA_SCALE`), no con la cámara dentro del coche ni con la
 fija (flag 2). Ojo: `wsl_build.sh` rehace `~/vr-build/vrde` desde `port/vrde-naomi.patch`: regenerar el parche antes
-de compilar. Comprobado en Flycast (`VR_FREEZE` 1745 y 1850). Imagen MD5 a572a7b8… en la carpeta del usuario; la
-.251 no respondía (apagada): **sin subir ni probar en placa**.
+de compilar. Comprobado en Flycast (`VR_FREEZE` 1745 y 1850). **Probado en placa (2026-12-02):** el usuario: "todo
+funciona perfecto".
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
@@ -271,6 +271,9 @@ Ver `tools/scan_rom.py` y docs/diseno.md: código SH-2 en ROM `0x20000` (48 KB) 
 `0x06000280` VBR `0x06000000`; esclavo PC `0x06000288` VBR `0x06000140`.
 
 ## Siguientes pasos
+
+**Versión 1.1 (2026-12-02, etiqueta v1.1):** sin franjas negras, letreros pegados a los bordes, cámara un 6 % más
+cerca y sin contador de cuadros (release sin `-DVR_FPS`; imagen MD5 8b002e70… en la .251). Probada en placa.
 
 **Versión 1.0 (2026-12-02, decisión del usuario):** se deja así. Probado en placa: carrera a 60, música, mandos,
 vistas y partículas. Pendiente si se retoma: la demo baja a 50-57 con muchos coches o escenario complejo (al jugar,
