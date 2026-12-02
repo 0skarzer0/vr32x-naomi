@@ -458,8 +458,10 @@ static void hud_compose(void)
 			for (int x = 0; x < 320; x++) {
 				unsigned off = (start + x) & 0x1FFFF;
 				uint16_t w = dram[off >> 1];
-				uint16_t pc = pal[(off & 1) ? (w & 0xFF) : (w >> 8)];
-				hud_image[y][x] = (pc & 0x8000) || vrde_hud_mask[off] ? argb1555(pc) : 0;
+				int index = (off & 1) ? (w & 0xFF) : (w >> 8);
+				uint16_t pc = pal[index];
+				/* el negro de la franja (color 1) transparente: debajo va el 3D o, si no, negro (video_frame) */
+				hud_image[y][x] = ((pc & 0x8000) && index != 1) || vrde_hud_mask[off] ? argb1555(pc) : 0;
 				opaque &= hud_image[y][x] != 0;
 			}
 			hud_row_opaque[y] = opaque;
@@ -546,14 +548,15 @@ static void video_init(void)
 	hud_tex = pvr_mem_malloc(512 * 256 * 2);
 }
 
-/* las filas first..last (de la imagen visible) de la imagen de PicoDrive, a profundidad z */
-static void screen_rows(int first, int last, float z)
+/* las filas first..last (de la imagen visible) de la imagen de PicoDrive, a profundidad z, con las filas
+ * src_first..src_last de la imagen (estiradas si son otras) */
+static void screen_rows_from(int first, int last, int src_first, int src_last, float z)
 {
 	pvr_poly_cxt_t cxt;
 	pvr_poly_hdr_t hdr;
 	pvr_vertex_t v;
-	float u1 = 320.0f / 512.0f, v0 = (core_visible_top + first) / 256.0f,
-		v1 = (core_visible_top + last + 1) / 256.0f, y0 = first * sy, y1 = (last + 1) * sy;
+	float u1 = 320.0f / 512.0f, v0 = (core_visible_top + src_first) / 256.0f,
+		v1 = (core_visible_top + src_last + 1) / 256.0f, y0 = first * sy, y1 = (last + 1) * sy;
 
 	if (last < first)
 		return;
@@ -570,6 +573,11 @@ static void screen_rows(int first, int last, float z)
 	v.x = 0;   v.y = y1; v.u = 0;  v.v = v1; pvr_prim(&v, sizeof(v));
 	v.flags = PVR_CMD_VERTEX_EOL;
 	v.x = 640; v.y = y1; v.u = u1; v.v = v1; pvr_prim(&v, sizeof(v));
+}
+
+static void screen_rows(int first, int last, float z)
+{
+	screen_rows_from(first, last, first, last, z);
 }
 
 /* ---- el cielo (plano B de la Mega Drive) con el PowerVR ----
@@ -680,15 +688,15 @@ static void sky_update(void)
 	vr_sky_updates++;
 }
 
-/* las filas first..last (de la imagen visible) del plano B, a profundidad z */
-static void sky_rows(int first, int last, float z)
+/* las filas first..last (de la imagen visible) del plano B, a profundidad z, con sus filas src_first..src_last */
+static void sky_rows_from(int first, int last, int src_first, int src_last, float z)
 {
 	pvr_poly_cxt_t cxt;
 	pvr_poly_hdr_t hdr;
 	pvr_vertex_t v;
 	float w = sky_wc * 8, h = sky_hc * 8;
 	float u0 = -sky_hs / w, u1 = (320 - sky_hs) / w;
-	float v0 = (first + sky_vs) / h, v1 = (last + 1 + sky_vs) / h;
+	float v0 = (src_first + sky_vs) / h, v1 = (src_last + 1 + sky_vs) / h;
 	float y0 = first * sy, y1 = (last + 1) * sy;
 
 	if (last < first)
@@ -733,12 +741,18 @@ static void sky_check(void)
 }
 #endif
 
-static void md_rows(int first, int last, float z)   /* el fondo de la Mega Drive: el plano B o la imagen de PicoDrive */
+/* el fondo de la Mega Drive: el plano B o la imagen de PicoDrive */
+static void md_rows_from(int first, int last, int src_first, int src_last, float z)
 {
 	if (sky_ready && vrde_sh2_off)
-		sky_rows(first, last, z);
+		sky_rows_from(first, last, src_first, src_last, z);
 	else
-		screen_rows(first, last, z);
+		screen_rows_from(first, last, src_first, src_last, z);
+}
+
+static void md_rows(int first, int last, float z)
+{
+	md_rows_from(first, last, first, last, z);
 }
 
 static uint32_t x32_argb(int index, uint32_t alpha)
@@ -929,6 +943,45 @@ static void fps_draw(void)
 }
 #endif
 
+/* Sin franjas negras (como vrde en panorámico, fills_borders): con la vista 3D completa (16-207: carrera y demo; la
+ * demo la estrecha al cerrarse), el 3D, el cielo y el suelo (plano B) llegan arriba y abajo, con el HUD encima.
+ * VR_CFLAGS=-DVR_KEEP_BORDERS las deja como el original. */
+static int fills_borders(const hle_frame_t *frame)
+{
+#ifdef VR_KEEP_BORDERS
+	return 0;
+#else
+	return frame->view_top == VIEW_TOP && frame->view_bottom == VIEW_BOTTOM;
+#endif
+}
+
+#define SKY_STRETCH 64
+
+/* las filas first..last en negro, por encima del 3D y por debajo del HUD */
+static void black_rows(int first, int last)
+{
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	pvr_vertex_t v;
+
+	if (last < first)
+		return;
+	pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
+	cxt.gen.culling = PVR_CULLING_NONE;
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	v.argb = 0xFF000000;
+	v.oargb = 0;
+	v.z = 110000.0f;
+	v.u = v.v = 0;
+	v.flags = PVR_CMD_VERTEX;
+	v.x = 0;   v.y = first * sy;      pvr_prim(&v, sizeof(v));
+	v.x = 640; v.y = first * sy;      pvr_prim(&v, sizeof(v));
+	v.x = 0;   v.y = (last + 1) * sy; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL;
+	v.x = 640; v.y = (last + 1) * sy; pvr_prim(&v, sizeof(v));
+}
+
 static void video_frame(const hle_frame_t *frame)
 {
 	sx = 640.0f / 320.0f;
@@ -944,11 +997,20 @@ static void video_frame(const hle_frame_t *frame)
 	if (frame == NULL) {
 		screen_rows(0, core_visible_lines - 1, 1.0f);
 	} else {
-		md_rows(0, core_visible_lines - 1, 1.0f);
+		if (fills_borders(frame)) {
+			/* el plano B es negro encima de la vista (líneas 0-15): sus filas de cielo 16-63 estiradas a 0-63 */
+			md_rows_from(0, SKY_STRETCH - 1, VIEW_TOP, SKY_STRETCH - 1, 1.0f);
+			md_rows(SKY_STRETCH, core_visible_lines - 1, 1.0f);
+		} else
+			md_rows(0, core_visible_lines - 1, 1.0f);
 		hle_polygons(frame, PVR_LIST_OP_POLY, 0);
-		/* fuera de la vista 3D, la imagen de PicoDrive por encima */
-		md_rows(0, frame->view_top - 1, 100000.0f);
-		md_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
+		if (!fills_borders(frame)) {
+			/* fuera de la vista 3D, la imagen de PicoDrive por encima, y las franjas negras del juego */
+			md_rows(0, frame->view_top - 1, 100000.0f);
+			md_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
+			black_rows(0, VIEW_TOP - 1);
+			black_rows(VIEW_BOTTOM + 1, core_visible_lines - 1);
+		}
 	}
 #ifdef VR_FPS
 	fps_draw();   /* siempre, también en los menús */

@@ -204,7 +204,16 @@ consola los polígonos de hasta 12×12 (`expand_small`, como `expand_polygon` de
 el antes): la hierba sale entera detrás del coche en vez de restos sueltos; lo grande no cambia. Imagen MD5
 51658bf2…. **En placa:** vista inclinada perfecta; en la aérea, demasiado gordo (el fuego del escape, todo junto).
 Ahora engorda 1/8 del lado mayor, entre 1/8 y 1/2 píxel (`SMALL_EXPAND`; los planos, al menos 0,6 de grueso).
-Imagen MD5 c5a9214c… en la .251 y lanzada; **sin probar en placa**.
+Imagen MD5 c5a9214c…. **Probado en placa: bien** (el usuario: "déjalo así").
+
+**Sin franjas negras (2026-12-02, a petición del usuario):** como vrde en panorámico (`fills_borders`). Con la vista
+completa (16-207: carrera y demo), en `hud_compose` el color 1 de las franjas (el negro) es transparente y
+`video_frame` no tapa las líneas 0-15 y 208-223: se ven los polígonos que ya pintaba el PowerVR (los que cruzan el
+borde), y debajo el plano B; arriba el plano B es negro, así que sus filas 16-63 se estiran a 0-63 (`SKY_STRETCH`,
+`md_rows_from`). Si la vista no está completa (transiciones, la demo al cerrarse), franjas negras con `black_rows`.
+`-DVR_KEEP_BORDERS` deja las del original. Comprobado en Flycast con `VR_FREEZE` 1850 (trasera, junto al box) y 2035
+(aérea): sin huecos. Imagen MD5 6c53ed4b… en la .251 y lanzada; **sin probar en placa** (pendiente: árboles o carteles
+que el juego descarte arriba, el cierre de la demo).
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
