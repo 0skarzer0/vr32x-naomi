@@ -793,6 +793,10 @@ int main(int argc, char **argv)
 	}
 	analog_install();
 	PicoIn.opt &= ~POPT_ACC_SPRITES;   /* sprites de Mega Drive sin el modo preciso (más rápido; el juego no lo necesita) */
+#ifdef VR_NOSOUND
+	/* prueba de velocidad: sin generar FM, PSG ni PWM (el Z80 sigue en marcha: el juego espera su respuesta) */
+	PicoIn.opt &= ~(POPT_EN_FM | POPT_EN_PSG | POPT_EN_PWM);
+#endif
 	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
 	vrde_sh2_off_enable = 1;
 	vrde_comm_write_hook = on_comm_write;

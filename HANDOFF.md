@@ -149,6 +149,9 @@ imagen e9c986aa). Quitado. Imagen MD5 897ee8a4…, **subida a la .251** (comprob
 acabar (sin 3D) 23-25. Lanzar desde la Pi sin la web: `setsid nohup python3 /sbin/piforce/wipiloader.py
 dc-vr32x_dc2naomict.bin.gz 10.0.0.4 relayoff hackon crazy-taxi generic-driving-no-ffb-support &` (deja en marcha el
 `dc2naomi_vmu.py watch` del juego anterior si lo había: matarlo).
+**Prueba sin sonido (2026-12-02):** `VR_CFLAGS="-DVR_FPS -DVR_NOSOUND"` quita FM, PSG y PWM (el Z80 sigue). Flycast:
+núcleo de carrera 10,8 -> 8,3 ms. Imagen MD5 edaeda77… subida a la .251 **con el nombre de la normal** (hay que
+volver a subir la 897ee8a4 después); a la espera de las cifras del usuario en placa.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
