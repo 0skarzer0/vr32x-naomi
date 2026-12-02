@@ -178,6 +178,12 @@ un byte por cuadro estéreo, estado del decodificador en el bucle), `build_music
 núcleo de carrera 10,8 -> **7,1 ms**. Imagen MD5 021c67b5… (11,4 MB) en la .251 con el nombre normal. **Probada en
 placa (2026-12-02):** el usuario: "funciona estupendamente", la da por versión 1.0. Música: la del pack de 32X (no
 la de Model 1, que es otro chip, YMW258, y otras pistas).
+**Mandos (2026-12-02, esquema del usuario: mando de Mega Drive de 3 botones):** perfil `vr32x` de dc2naomi con
+`"pads": "wheelud"`: volante = izquierda/derecha (analógico; cruceta en los topes), palanca = arriba/abajo (marchas),
+acelerador = B, freno = A (analógicos en carrera por `analog.c`; también como botones por encima de 64 para los
+menús), START = START (al soltar), START con el acelerador pisado = C (vista). El mapa manda START+acelerador como Y
+y no manda los pedales con START pulsado: `pad_read` convierte Y en C y sigue con el último valor de los pedales.
+Imagen MD5 41aec0a5… en la .251 y lanzada; **sin probar en placa**.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,

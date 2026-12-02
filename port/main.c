@@ -916,12 +916,26 @@ static uint16_t pad_read(void)
 	cont_state_t *st;
 	uint16_t b = 0;
 
+	static int last_gas, last_brake;
+	int gas, brake;
+
 	if (dev == NULL || (st = (cont_state_t *) maple_dev_status(dev)) == NULL)
 		return 0;
+	/* el mueble como un mando de Mega Drive de 3 botones (el esquema del usuario, 2026-12-02), con el mapa "wheelud"
+	 * del residente (dc2naomi): volante = izquierda/derecha (analógico, y la cruceta en los topes para los menús),
+	 * palanca = arriba/abajo (marchas), acelerador = B y freno = A (analógicos en carrera: gatillos R/L), START = START
+	 * (al soltarlo), START con el acelerador pisado = C (cambio de vista). El residente manda START+acelerador como Y
+	 * y START+freno como X, y mientras START está pulsado no manda los pedales: aquí se sigue con lo último que
+	 * marcaban, para no soltar el acelerador al cambiar de vista. START + palanca = B/A (del mapa; no estorba). */
+	gas = st->rtrig;
+	brake = st->ltrig;
+	if (st->buttons & CONT_Y) gas = last_gas;     /* (Y y X solo llegan con START pulsado) */
+	if (st->buttons & CONT_X) brake = last_brake;
+	last_gas = gas;
+	last_brake = brake;
 	if (st->buttons & CONT_A) b |= 1 << GBTN_A;
 	if (st->buttons & CONT_B) b |= 1 << GBTN_B;
-	if (st->buttons & CONT_X) b |= 1 << GBTN_X;
-	if (st->buttons & CONT_Y) b |= 1 << GBTN_Y;
+	if (st->buttons & CONT_Y) b |= 1 << GBTN_C;
 	if (st->buttons & CONT_C) b |= 1 << GBTN_C;
 	if (st->buttons & CONT_Z) b |= 1 << GBTN_Z;
 	if (st->buttons & CONT_START) b |= 1 << GBTN_START;
@@ -929,12 +943,14 @@ static uint16_t pad_read(void)
 	if (st->buttons & CONT_DPAD_DOWN) b |= 1 << GBTN_DOWN;
 	if (st->buttons & CONT_DPAD_LEFT) b |= 1 << GBTN_LEFT;
 	if (st->buttons & CONT_DPAD_RIGHT) b |= 1 << GBTN_RIGHT;
+	if (gas > 64) b |= 1 << GBTN_B;           /* también como botones: los menús */
+	if (brake > 64) b |= 1 << GBTN_A;
 	vr_live.joyx = (uint32_t) st->joyx;
-	vr_live.rtrig = st->rtrig;
-	vr_live.ltrig = st->ltrig;
-	/* en analógico: el stick (-128..127, negativo = izquierda) y los gatillos (0..255) */
+	vr_live.rtrig = gas;
+	vr_live.ltrig = brake;
+	/* en analógico: el stick (-128..127, negativo = izquierda) y los pedales (0..255) */
 	analog_set_input(analog_stick_target(st->joyx * 256, 10),
-		analog_trigger_amount(st->rtrig * 128, 8), analog_trigger_amount(st->ltrig * 128, 8));
+		analog_trigger_amount(gas * 128, 8), analog_trigger_amount(brake * 128, 8));
 	return b;
 }
 
