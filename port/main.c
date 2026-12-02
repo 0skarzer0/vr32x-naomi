@@ -743,6 +743,18 @@ static uint16_t pad_read(void)
 }
 
 /* el HLE sigue al juego por los ganchos de COMM y DREQ del núcleo (pico.h) */
+#ifdef VR_Z80LOG
+/* depuración: las escrituras del 68000 en la RAM del Z80 (órdenes al driver de sonido), en un anillo */
+extern void (*vrde_zram_hook)(uint32_t a, uint32_t d, uint32_t pc);
+uint32_t vr_zlog[8192], vr_zlog_n;   /* cuadro << 16 | dirección, valor << 24 | pc */
+static void on_zram_write(uint32_t a, uint32_t d, uint32_t pc)
+{
+	uint32_t i = vr_zlog_n++ & 4095;
+	vr_zlog[i * 2] = (vr_live.frames << 16) | a;
+	vr_zlog[i * 2 + 1] = (d << 24) | (pc & 0xffffff);
+}
+#endif
+
 static void on_comm_write(int writer, unsigned int pc, unsigned int offset, unsigned int value, int size)
 {
 	(void) pc;
@@ -800,6 +812,9 @@ int main(int argc, char **argv)
 	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
 	vrde_sh2_off_enable = 1;
 	vrde_comm_write_hook = on_comm_write;
+#ifdef VR_Z80LOG
+	vrde_zram_hook = on_zram_write;
+#endif
 	vrde_dreq_write_hook = on_dreq_write;
 	vr_live.stage = 3;
 	audio_init();

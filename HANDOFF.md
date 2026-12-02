@@ -151,7 +151,16 @@ dc-vr32x_dc2naomict.bin.gz 10.0.0.4 relayoff hackon crazy-taxi generic-driving-n
 `dc2naomi_vmu.py watch` del juego anterior si lo había: matarlo).
 **Prueba sin sonido (2026-12-02):** `VR_CFLAGS="-DVR_FPS -DVR_NOSOUND"` quita FM, PSG y PWM (el Z80 sigue). Flycast:
 núcleo de carrera 10,8 -> 8,3 ms. Imagen MD5 edaeda77… subida a la .251 **con el nombre de la normal** (hay que
-volver a subir la 897ee8a4 después); a la espera de las cifras del usuario en placa.
+volver a subir la 897ee8a4 después). **En placa sin sonido FM** (se siguen oyendo el DAC: tambores, platillos, voces,
+motor, derrapes): logo 60, demo 48-60 (baja con otros coches o escenario complejo), selección de modo 32-35, coche
+25-26, circuito 24-27, salida de boxes 60, puntos de control 59 y vuelve a 60, resultados 26-28. Así que el bajón de
+los puntos de control es la música FM; los menús ganan poco (el resto es SH-2/32X). La música del juego está en la
+carpeta del usuario como VGM (29 pistas, 10,6 min; 5 con bucle): idea de pistas pregrabadas en el AICA.
+**Quién toca la música (2026-12-02, `VR_CFLAGS=-DVR_Z80LOG`, anillo `vr_zlog` de escrituras del 68000 en la RAM del
+Z80 y en el YM2612):** el driver de música va **en el 68000** (código en la ROM ~0x030D00, mapeada en 0x8B0Dxx;
+escribe el YM2612 directamente, 12-24 escrituras por cuadro). El Z80 solo toca el DAC: tras subir su driver (cuadro
+14) el 68000 solo le manda efectos por `0FFE` (01, 02, 1D… motor/derrapes/voces) y `0FFD`. Para pistas pregrabadas
+habría que encontrar la cola de órdenes del driver del 68000 (en su RAM), no en el Z80.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
