@@ -759,7 +759,9 @@ static uint32_t x32_argb(int index, uint32_t alpha)
 #else
 #define SMALL_POLYGON -1.0f   /* prueba: sin engordar (como antes) */
 #endif
-#define SMALL_EXPAND  0.5f
+/* Cuánto: 1/8 del lado mayor, entre 1/8 y 1/2 píxel. Con 1/2 para todos, en la vista aérea (partículas de 1-3
+ * píxeles) salían demasiado gordas y el fuego del escape se juntaba en una mancha (probado en placa). */
+#define SMALL_EXPAND(size) fminf(fmaxf((size) / 8.0f, 0.125f), 0.5f)
 
 /* el polígono convexo x, y (n vértices) movido `e` hacia fuera; devuelve los vértices de out (hasta 2n) */
 static int expand_small(const float *x, const float *y, int n, float e, float *ox, float *oy)
@@ -780,7 +782,8 @@ static int expand_small(const float *x, const float *y, int n, float e, float *o
 			}
 		float len = sqrtf(best), dx = 1, dy = 0;
 		if (len > 1e-3f) { dx = (x[b] - x[a]) / len; dy = (y[b] - y[a]) / len; }
-		float ux = dx * e, uy = dy * e, px = -dy * e, py = dx * e;   /* a lo largo y de través */
+		float t = fmaxf(e, 0.3f);   /* de través, al menos 0,6 de grueso: más fino, el PowerVR lo deja a trozos */
+		float ux = dx * e, uy = dy * e, px = -dy * t, py = dx * t;   /* a lo largo y de través */
 		ox[0] = x[a] - ux + px; oy[0] = y[a] - uy + py;
 		ox[1] = x[b] + ux + px; oy[1] = y[b] + uy + py;
 		ox[2] = x[b] + ux - px; oy[2] = y[b] + uy - py;
@@ -838,7 +841,7 @@ static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
 			y0 = fminf(y0, y[k]); y1 = fmaxf(y1, y[k]);
 		}
 		if (x1 - x0 <= SMALL_POLYGON && y1 - y0 <= SMALL_POLYGON) {
-			n = expand_small(x, y, n, SMALL_EXPAND, ex, ey);
+			n = expand_small(x, y, n, SMALL_EXPAND(fmaxf(x1 - x0, y1 - y0)), ex, ey);
 			vx = ex;
 			vy = ey;
 		}

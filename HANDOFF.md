@@ -202,7 +202,9 @@ consola los polígonos de hasta 12×12 (`expand_small`, como `expand_polygon` de
 1 píxel de grueso) y manda cada polígono como tira en zigzag (hasta 8 vértices). En Flycast, cuadro congelado con
 `VR_CFLAGS="-DVR_AUTOPAD -DVR_AUTOVIEW -DVR_FREEZE=2035"` (vista aérea, entrando en la hierba; `-DVR_NOEXPAND` para
 el antes): la hierba sale entera detrás del coche en vez de restos sueltos; lo grande no cambia. Imagen MD5
-51658bf2… en la .251 y lanzada; **sin probar en placa**.
+51658bf2…. **En placa:** vista inclinada perfecta; en la aérea, demasiado gordo (el fuego del escape, todo junto).
+Ahora engorda 1/8 del lado mayor, entre 1/8 y 1/2 píxel (`SMALL_EXPAND`; los planos, al menos 0,6 de grueso).
+Imagen MD5 c5a9214c… en la .251 y lanzada; **sin probar en placa**.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
