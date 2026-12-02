@@ -22,6 +22,8 @@
 #   D2N    clon de dc2naomi con los perfiles vr32x/vr32x_dbg               (por defecto: ../dc2naomi junto a este repo)
 #   KOS_NAOMI_ENV environ.sh del árbol KOS_SUBARCH=naomi (loader)          (por defecto: /opt/toolchains/dc/kos-naomi/environ.sh)
 #   VR_CFLAGS  opciones del front end, p. ej. -DVR_AUTOPAD (piloto automático para pruebas)
+#   MUSIC  el .zip de VGM de la música del juego (Virtua Racing Deluxe (32X), 29 pistas): la música va pregrabada en
+#          el disco (MUSIC.BIN, tools/music) en vez de emular el FM, que cuesta ~2,5 ms por cuadro (sin él: FM emulado)
 #   PROFILE vr32x, o vr32x_dbg (log de KOS en pantalla y diagnóstico)    (por defecto: vr32x)
 set -eo pipefail   # (sin -u: el environ.sh de KallistiOS lee variables sin definir)
 
@@ -108,6 +110,12 @@ rm -rf "$DISC"; mkdir -p "$DISC"
 [ -x "$KOS/utils/makeip/makeip" ] || make -C "$KOS/utils/makeip"
 "$KOS/utils/makeip/makeip" "$HERE/ip.txt" "$DISC/IP.BIN" >/dev/null
 cp "$B/1ST_READ.BIN" "$ROM" "$DISC/"
+# la música pregrabada (opcional): MUSIC=el .zip de VGM de Virtua Racing Deluxe (32X) -> MUSIC.BIN; sin ella suena
+# el FM emulado
+if [ -n "$MUSIC" ]; then
+    say "música pregrabada: $MUSIC"
+    bash "$HERE/tools/music/build_music.sh" "$V/third_party/picodrive" "$(realpath "$MUSIC")" "$DISC/MUSIC.BIN"
+fi
 ls -la "$DISC"
 
 # 6. la imagen de NAOMI (el loader de dc2naomi se compila con el árbol KOS_SUBARCH=naomi)

@@ -159,8 +159,24 @@ carpeta del usuario como VGM (29 pistas, 10,6 min; 5 con bucle): idea de pistas 
 **Quién toca la música (2026-12-02, `VR_CFLAGS=-DVR_Z80LOG`, anillo `vr_zlog` de escrituras del 68000 en la RAM del
 Z80 y en el YM2612):** el driver de música va **en el 68000** (código en la ROM ~0x030D00, mapeada en 0x8B0Dxx;
 escribe el YM2612 directamente, 12-24 escrituras por cuadro). El Z80 solo toca el DAC: tras subir su driver (cuadro
-14) el 68000 solo le manda efectos por `0FFE` (01, 02, 1D… motor/derrapes/voces) y `0FFD`. Para pistas pregrabadas
-habría que encontrar la cola de órdenes del driver del 68000 (en su RAM), no en el Z80.
+14) el 68000 solo le manda efectos por `0FFE` (01, 02, 1D… motor/derrapes/voces) y `0FFD`.
+**Música pregrabada (2026-12-02):** el driver del 68000 es un SMPS: RAM en `$FF8500`, cola de órdenes `$FF850A-D`,
+orden en curso `$9(a6)`, pausa `$7(a6)`; canciones $81-$9E (tabla en la ROM `$32AB8`), efectos FM $A0-$D2, $D8-$EF
+efectos del DAC al Z80 (`0FFE` = orden - $D7), $F0 fundido corto (5 pasos cada 2 cuadros) y parar todo, $F1/$F2
+parar efectos, el resto de $Fx y < $80 parar todo. **Parche** (`music_patch_rom` en `port/main.c`, solo si hay
+`MUSIC.BIN` y la ROM cuadra): en ROM 0x30574 un `jsr` a 0x7F000 (hueco de $FF) que escribe la orden en `$A0FFFE`
+(gancho `vrde_music_hook` en `pico/memory.c`) y cambia las canciones por $80: el FM solo hace los efectos (y sin
+canales sonando apenas cuesta: el YM2612 de PicoDrive salta los canales callados). **Tabla canción -> pista:**
+`VR_CFLAGS=-DVR_MUSIC_SCAN` pide cada canción cada 300 cuadros y guarda sus primeras escrituras FM (`vr_mscan`);
+comparadas con los VGM (Jaccard de registros de instrumento y luego inclusión) salen todas claras salvo $9D (sus
+instrumentos están en el final de "Demonstration": le doy ese trozo, sin oírlo en el juego). $9B = "Demonstration"
+entera (la demo la pide; `vr_mus_log` = órdenes recibidas). `tools/music/`: `vgm2raw.c` (VGM -> PCM 22050 Hz con el
+YM2612/SN76489 de PicoDrive y su mezcla, DAC incluido: los tambores de la música van en el DAC), `adpcm.c` (IMA ADPCM,
+un byte por cuadro estéreo, estado del decodificador en el bucle), `build_music.py` (tabla y `MUSIC.BIN`, 14 MB).
+`MUSIC=pack.zip` en `build_vr.sh` lo mete en el disco. En la NAOMI: hilo de sonido lee por delante 4 KB del disco
+(NetDIMM) a un anillo de 32 KB, decodifica y suma a la salida de PicoDrive; pausa del driver = música parada. Flycast:
+núcleo de carrera 10,8 -> **7,1 ms**. Imagen MD5 021c67b5… (11,4 MB) subida a la .251 con el nombre normal y lanzada;
+**sin probar en placa ni escuchada**.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,

@@ -20,6 +20,8 @@ En este repositorio no hay nada con copyright de terceros: ni la ROM, ni BIOS, n
 - `build_vr.sh`, `port/`: el port (front end `port/main.c`, cambios al núcleo en `port/vrde-naomi.patch`).
 - `tools/pcprof.py vr.elf RAM.bin`: cuenta por función las muestras del perfilador del port.
 - `tools/scan_rom.py ROM.32x|ROM.zip`: cabecera 32X y lo que el código SH-2 usa que no corre igual en un SH-4.
+- `tools/music/`: la música pregrabada (`MUSIC=pack.zip bash build_vr.sh ...`): pasa el pack VGM de la música del
+  juego (no está aquí: lo pone cada uno) a IMA ADPCM con el FM y el PSG de PicoDrive, por número de canción del driver.
 
 - `experiments/sh2off/`: el experimento de la carrera sin SH-2 (parche sobre VirtuaRacingDeluxeEnhanced, `run.sh`
   para reproducirlo, `compare.py`).
@@ -29,6 +31,8 @@ En este repositorio no hay nada con copyright de terceros: ni la ROM, ni BIOS, n
 - **PokaMilkTea** ([VirtuaRacingDeluxeEnhanced](https://github.com/PokaMilkTea/VirtuaRacingDeluxeEnhanced)): el 3D de
   la carrera reescrito en C y comprobado píxel a píxel, y `vrdetrace`, base del experimento.
 - **notaz** y colaboradores de [PicoDrive](https://github.com/notaz/picodrive).
+- **CRV** y [VGMRips](https://vgmrips.net/): el pack VGM de la música de Virtua Racing Deluxe (32X), del que sale la
+  música pregrabada; música de **Naofumi Hataya**, **Takenobu Mitsuyoshi** y **Tomoko Sasaki** (Sega).
 
 - **Matías Zanolli** y colaboradores de [sega-vr-disasm](https://github.com/matiaszanolli/sega-vr-disasm) (MIT): el
   desensamblado y la documentación del juego, sin los que esto no se plantearía.

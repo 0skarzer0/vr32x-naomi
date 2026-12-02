@@ -2527,10 +2527,10 @@ index 3b3342a..4be922f 100644
  
    elprintf_sh2(sh2, EL_32X|EL_ANOMALY, 
 diff --git a/third_party/picodrive/pico/memory.c b/third_party/picodrive/pico/memory.c
-index e58e14c..50ed1bd 100644
+index e58e14c..f2d5a05 100644
 --- a/third_party/picodrive/pico/memory.c
 +++ b/third_party/picodrive/pico/memory.c
-@@ -1,1897 +1,1902 @@
+@@ -1,1897 +1,1907 @@
 -/*
 - * memory handling
 - * (c) Copyright Dave, 2004
@@ -5474,8 +5474,13 @@ index e58e14c..50ed1bd 100644
 +}
 +
 +void (*vrde_zram_hook)(u32 a, u32 d, u32 pc);
++void (*vrde_music_hook)(u32 id);
 +static void PicoWrite8_z80(u32 a, u32 d)
 +{
++  if ((a & 0xffff) == 0xfffe && vrde_music_hook) { // VRDE (NAOMI): the patched sound driver reports an order
++    vrde_music_hook(d & 0xff);
++    return;
++  }
 +  if ((Pico.m.z80Run | Pico.m.z80_reset) && !(PicoIn.quirks & PQUIRK_NO_Z80_BUS_LOCK)) {
 +    // verified on real hw
 +    elprintf(EL_ANOMALY, "68k z80 write with no bus or reset! [%06x] %02x @ %06x", a, d&0xff, SekPc);

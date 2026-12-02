@@ -133,6 +133,199 @@ static uint32_t afifo[AFIFO];
 static volatile unsigned ahead, atail;
 static snd_stream_hnd_t astream = SND_STREAM_INVALID;
 
+/* ---- música pregrabada (MUSIC.BIN en el disco, tools/music) ----
+ * La música del juego la toca el driver de sonido del 68000 (SMPS) con el FM del YM2612, que emulado cuesta ~2,5 ms
+ * por cuadro. Con MUSIC.BIN, un parche del driver (music_patch_rom) avisa de cada orden y no arranca las canciones
+ * ($81-$9E): suenan grabadas (IMA ADPCM, 22050 Hz estéreo, un byte por cuadro) desde el disco. Los efectos (FM $A0-$D2,
+ * DAC del Z80, PSG) siguen emulados. Todo lo de la grabación va en el hilo de sonido: el juego solo deja el pedido. */
+#define MUS_RING 32768                   /* bytes de ADPCM leídos por delante (1,5 s), potencia de 2 */
+#define MUS_CHUNK 4096
+#define MUS_STOP 0x100
+#define MUS_FADE 0x200
+typedef struct { uint32_t id, off, frames; int32_t loop, pl, il, pr, ir; } mus_ent_t;
+static mus_ent_t mus_tab[48];
+static int mus_n;
+static file_t mus_fd = -1;
+static volatile int mus_req = -1, mus_pause;   /* del hilo del juego: canción, MUS_STOP o MUS_FADE; juego en pausa */
+static const mus_ent_t *mus_cur;               /* lo demás, solo del hilo de sonido */
+static uint8_t mus_ring[MUS_RING];
+static uint32_t mus_rh, mus_rt, mus_rpos, mus_dpos;
+static int mus_pl, mus_il, mus_pr, mus_ir, mus_vol, mus_fade, mus_reading;
+uint32_t vr_mus_log[64], vr_mus_log_n;          /* las órdenes al driver (cuadro << 8 | orden) */
+
+static const int16_t ima_steps[89] = {
+	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+	107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+	876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+	5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+	27086, 29794, 32767 };
+static const int8_t ima_adj[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+
+static inline int ima_dec(int *pred, int *idx, int code)   /* el inverso de tools/music/adpcm.c */
+{
+	int step = ima_steps[*idx], vp = step >> 3;
+	if (code & 4) vp += step;
+	if (code & 2) vp += step >> 1;
+	if (code & 1) vp += step >> 2;
+	*pred += code & 8 ? -vp : vp;
+	if (*pred > 32767) *pred = 32767;
+	if (*pred < -32768) *pred = -32768;
+	*idx += ima_adj[code];
+	if (*idx < 0) *idx = 0;
+	if (*idx > 88) *idx = 88;
+	return *pred;
+}
+
+static void music_init(void)
+{
+	uint32_t hdr[2];
+	mus_fd = fs_open("/cd/MUSIC.BIN", O_RDONLY);
+	if (mus_fd < 0)
+		return;
+	if (fs_read(mus_fd, hdr, 8) != 8 || hdr[0] != 0x554d5256 /* "VRMU" */ || hdr[1] > 48 ||
+	    fs_read(mus_fd, mus_tab, hdr[1] * sizeof(mus_ent_t)) != (ssize_t) (hdr[1] * sizeof(mus_ent_t))) {
+		printf("vr: MUSIC.BIN no vale: FM emulado\n");
+		fs_close(mus_fd);
+		mus_fd = -1;
+		return;
+	}
+	mus_n = hdr[1];
+	printf("vr: música pregrabada, %d canciones\n", mus_n);
+}
+
+/* hilo del juego (dentro del 68000): el driver parcheado avisa de cada orden */
+static void music_on_order(uint32_t id)
+{
+	if (id == 0x80)                         /* "nada": el driver pasa por aquí cada cuadro */
+		return;
+	vr_mus_log[vr_mus_log_n++ & 63] = (vr_live.frames << 8) | id;
+	if (id >= 0x81 && id <= 0x9e)
+		mus_req = id;
+	else if (id == 0xf0)                    /* fundido corto (5 pasos cada 2 cuadros) y parar todo */
+		mus_req = MUS_FADE;
+	else if (id < 0x80 || (id >= 0xf3 && id != 0xfb))   /* parar todo */
+		mus_req = MUS_STOP;
+}
+
+/* el driver (ROM 0x30574, "move.b #$80,$9(a6)" tras sacar la orden de la cola en d7) salta a un trozo nuestro en un
+ * hueco de la ROM: avisa de la orden escribiendo d7 en $A0FFFE (pico/memory.c: vrde_music_hook) y, si es una canción,
+ * la cambia por $80 (no hacer nada) */
+#define MUS_HOOK_AT 0x030574
+#define MUS_TRAMP   0x07f000
+static void music_patch_rom(void)
+{
+	static const uint8_t orig[6] = { 0x1d, 0x7c, 0x00, 0x80, 0x00, 0x09 };
+	static const uint8_t jsr[6] = { 0x4e, 0xb9, 0x00, 0x88 + (MUS_TRAMP >> 16), (MUS_TRAMP >> 8) & 0xff,
+		MUS_TRAMP & 0xff };
+	static const uint8_t tramp[28] = {
+		0x1d, 0x7c, 0x00, 0x80, 0x00, 0x09,     /* move.b #$80,$9(a6)   (lo que había) */
+		0x13, 0xc7, 0x00, 0xa0, 0xff, 0xfe,     /* move.b d7,$a0fffe.l  (aviso) */
+		0x0c, 0x07, 0x00, 0x81,                 /* cmpi.b #$81,d7 */
+		0x65, 0x08,                             /* bcs.s  rts */
+		0x0c, 0x07, 0x00, 0x9f,                 /* cmpi.b #$9f,d7 */
+		0x62, 0x02,                             /* bhi.s  rts */
+		0x7e, 0x80,                             /* moveq  #-128,d7: la canción no se toca */
+		0x4e, 0x75 };                           /* rts */
+	extern void (*vrde_music_hook)(uint32_t id);
+	int i;
+
+	if (Pico.romsize < MUS_TRAMP + sizeof(tramp))
+		goto nope;
+	for (i = 0; i < 6; i++)
+		if (Pico.rom[(MUS_HOOK_AT + i) ^ 1] != orig[i])
+			goto nope;
+	for (i = 0; i < (int) sizeof(tramp); i++)
+		if (Pico.rom[(MUS_TRAMP + i) ^ 1] != 0xff)
+			goto nope;
+	for (i = 0; i < (int) sizeof(tramp); i++)
+		Pico.rom[(MUS_TRAMP + i) ^ 1] = tramp[i];
+	for (i = 0; i < 6; i++)
+		Pico.rom[(MUS_HOOK_AT + i) ^ 1] = jsr[i];
+	vrde_music_hook = music_on_order;
+	return;
+nope:
+	printf("vr: la ROM no es la esperada: FM emulado\n");
+	mus_n = 0;
+}
+
+/* hilo de sonido: pedidos y lectura por delante */
+static void music_service(void)
+{
+	int r = mus_req;
+	if (r >= 0) {
+		mus_req = -1;
+		if (r == MUS_STOP)
+			mus_cur = NULL;
+		else if (r == MUS_FADE)
+			mus_fade = mus_cur != NULL;
+		else {
+			mus_cur = NULL;
+			for (int i = 0; i < mus_n; i++)
+				if (mus_tab[i].id == (uint32_t) r)
+					mus_cur = &mus_tab[i];
+			mus_rh = mus_rt = mus_rpos = mus_dpos = 0;
+			mus_pl = mus_il = mus_pr = mus_ir = 0;
+			mus_vol = 256;
+			mus_fade = 0;
+			mus_reading = mus_cur != NULL;
+		}
+	}
+	while (mus_cur && mus_reading && MUS_RING - (mus_rh - mus_rt) >= MUS_CHUNK) {
+		uint32_t n = mus_cur->frames - mus_rpos, at = mus_rh & (MUS_RING - 1);
+		if (n > MUS_CHUNK) n = MUS_CHUNK;
+		if (n > MUS_RING - at) n = MUS_RING - at;
+		if (fs_seek(mus_fd, mus_cur->off + mus_rpos, SEEK_SET) < 0 ||
+		    fs_read(mus_fd, mus_ring + at, n) != (ssize_t) n) {
+			mus_reading = 0;
+			break;
+		}
+		mus_rh += n;
+		mus_rpos += n;
+		if (mus_rpos >= mus_cur->frames) {
+			if (mus_cur->loop >= 0)
+				mus_rpos = mus_cur->loop;
+			else
+				mus_reading = 0;
+		}
+	}
+}
+
+/* hilo de sonido: suma la canción a n cuadros */
+static void music_mix(int16_t *bl, int16_t *br, unsigned n)
+{
+	const mus_ent_t *c = mus_cur;
+	if (!c || mus_pause)
+		return;
+	for (unsigned i = 0; i < n; i++) {
+		int l, r;
+		if (mus_dpos >= c->frames) {
+			if (c->loop < 0) {
+				mus_cur = NULL;
+				return;
+			}
+			mus_dpos = c->loop;
+			mus_pl = c->pl; mus_il = c->il; mus_pr = c->pr; mus_ir = c->ir;
+		}
+		if (mus_rh == mus_rt)
+			return;                     /* el disco no llegó a tiempo: silencio, sin perder el sitio */
+		int b = mus_ring[mus_rt++ & (MUS_RING - 1)];
+		mus_dpos++;
+		l = ima_dec(&mus_pl, &mus_il, b >> 4);
+		r = ima_dec(&mus_pr, &mus_ir, b & 15);
+		if (mus_fade && ++mus_fade % 14 == 0 && --mus_vol <= 0) {   /* ~0,16 s hasta 0, como el driver con $F0 */
+			mus_cur = NULL;
+			return;
+		}
+		if (mus_fade) {
+			l = l * mus_vol >> 8;
+			r = r * mus_vol >> 8;
+		}
+		l += bl[i]; r += br[i];
+		bl[i] = l > 32767 ? 32767 : l < -32768 ? -32768 : l;
+		br[i] = r > 32767 ? 32767 : r < -32768 ? -32768 : r;
+	}
+}
+
 static size_t audio_fill(snd_stream_hnd_t h, uintptr_t left, uintptr_t right, size_t req)
 {
 	static int16_t bl[2048] __attribute__((aligned(32))), br[2048] __attribute__((aligned(32)));
@@ -149,6 +342,7 @@ static size_t audio_fill(snd_stream_hnd_t h, uintptr_t left, uintptr_t right, si
 	if (avail < n)
 		vr_live.audio_under++;
 	atail = tail + (avail < n ? avail : n);
+	music_mix(bl, br, n);
 	spu_memload_sq(left & 0x1FFFFF, bl, n * 2);
 	spu_memload_sq(right & 0x1FFFFF, br, n * 2);
 	return n * 4;
@@ -158,6 +352,8 @@ static void *audio_thread(void *p)
 {
 	(void) p;
 	for (;;) {
+		if (mus_n)
+			music_service();
 		snd_stream_poll(astream);
 		thd_sleep(5);
 	}
@@ -755,6 +951,33 @@ static void on_zram_write(uint32_t a, uint32_t d, uint32_t pc)
 }
 #endif
 
+#ifdef VR_MUSIC_SCAN
+/* depuración: pide cada canción del driver ($81-$9E) cada 300 cuadros y guarda sus primeras escrituras FM, para
+ * emparejarlas con las pistas VGM (tools/music) */
+extern void (*vrde_zram_hook)(uint32_t a, uint32_t d, uint32_t pc);
+uint16_t vr_mscan[30][1024];
+uint32_t vr_mscan_n[30];
+static int mscan_cur = -1, mscan_left;
+static void on_fm_scan(uint32_t a, uint32_t d, uint32_t pc)
+{
+	(void) pc;
+	if (!(a & 0x8000) || mscan_cur < 0 || mscan_left <= 0 || vr_mscan_n[mscan_cur] >= 1024)
+		return;
+	vr_mscan[mscan_cur][vr_mscan_n[mscan_cur]++] = (uint16_t) (((a & 3) << 8) | (d & 0xff));
+}
+static void music_scan_frame(void)
+{
+	unsigned f = vr_live.frames;
+	if (mscan_left > 0)
+		mscan_left--;
+	if (f >= 600 && (f - 600) % 300 == 0 && (f - 600) / 300 < 30) {
+		mscan_cur = (f - 600) / 300;
+		mscan_left = 240;
+		PicoMem.ram[0x850a ^ 1] = 0x81 + mscan_cur;
+	}
+}
+#endif
+
 static void on_comm_write(int writer, unsigned int pc, unsigned int offset, unsigned int value, int size)
 {
 	(void) pc;
@@ -815,8 +1038,16 @@ int main(int argc, char **argv)
 #ifdef VR_Z80LOG
 	vrde_zram_hook = on_zram_write;
 #endif
+#ifdef VR_MUSIC_SCAN
+	vrde_zram_hook = on_fm_scan;
+#endif
 	vrde_dreq_write_hook = on_dreq_write;
 	vr_live.stage = 3;
+	music_init();
+#ifndef VR_MUSIC_SCAN
+	if (mus_n)
+		music_patch_rom();
+#endif
 	audio_init();
 	vr_live.stage = 4;
 
@@ -875,6 +1106,10 @@ int main(int argc, char **argv)
 			Pico.video.debug_p |= PVD_KILL_32X | PVD_KILL_A | PVD_KILL_S_LO | PVD_KILL_S_HI;
 		else
 			Pico.video.debug_p &= ~(PVD_KILL_32X | PVD_KILL_A | PVD_KILL_S_LO | PVD_KILL_S_HI);
+#ifdef VR_MUSIC_SCAN
+		music_scan_frame();
+#endif
+		mus_pause = mus_n && PicoMem.ram[0x8507 ^ 1];   /* el driver en pausa ($FF8507) */
 		core_run_frame(buttons);
 		uint64_t tc = timer_us_gettime64(), th;
 		{
