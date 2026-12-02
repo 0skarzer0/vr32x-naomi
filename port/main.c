@@ -51,6 +51,9 @@ struct vr_live {
 } vr_live __attribute__((aligned(32))) = { "VRLIVE1" };
 
 static volatile uint32_t vblank_count;
+#ifdef VR_VDP_DEBUG
+uint32_t vr_vdp_regs[32];
+#endif
 static volatile int vr_pacing;   /* esperando al ritmo: el perfilador no cuenta esas muestras */
 
 /* perfilador: en cada vblank, el PC y el PR interrumpidos (tools/pcprof.py los cuenta por función) */
@@ -202,6 +205,7 @@ static void audio_push(const int16_t *samples, int frames)
  * los tramados (sombras, humo) a medias en la translúcida. Fuera de las líneas de la vista 3D (16-207 en carrera)
  * se vuelve a poner la imagen de PicoDrive por encima. */
 static pvr_ptr_t screen_tex, hud_tex;
+static pvr_ptr_t sky_tex;   /* el plano B (ver "el cielo"), más abajo */
 static float sx, sy;
 
 /* ---- el HUD de carrera y las franjas ----
@@ -341,6 +345,7 @@ static void video_init(void)
 	pvr_init(&params);
 	pvr_set_bg_color(0, 0, 0);
 	screen_tex = pvr_mem_malloc(512 * 256 * 2);
+	sky_tex = pvr_mem_malloc(4096 * 64 * 2);   /* hasta 4096 celdas (el máximo del VDP) */
 	hud_tex = pvr_mem_malloc(512 * 256 * 2);
 }
 
@@ -368,6 +373,175 @@ static void screen_rows(int first, int last, float z)
 	v.x = 0;   v.y = y1; v.u = 0;  v.v = v1; pvr_prim(&v, sizeof(v));
 	v.flags = PVR_CMD_VERTEX_EOL;
 	v.x = 640; v.y = y1; v.u = u1; v.v = v1; pvr_prim(&v, sizeof(v));
+}
+
+/* ---- el cielo (plano B de la Mega Drive) con el PowerVR ----
+ * En carrera la Mega Drive solo muestra el plano B (cielo y montes, scroll de pantalla entera) y el color de fondo.
+ * En vez de pintarlo PicoDrive línea a línea (~17 % del tiempo), el plano entero (128x32 celdas en el juego) está en
+ * una textura RGB565 que se rehace por celdas solo cuando cambian su entrada de la tabla de nombres, su tile o su
+ * línea de paleta; cada imagen lo dibuja un único rectángulo con el scroll (la textura se repite). Mismos colores
+ * que PicoDrive (su PXCONV RGB565 con el escalón no lineal). Si el juego usara otro modo (scroll por líneas o
+ * columnas, sombra/brillo, H32, entrelazado), lo vuelve a pintar PicoDrive. */
+static uint16_t sky_vram[0x8000];        /* la VRAM de la última actualización */
+static uint16_t sky_nt[4096];            /* las entradas de la tabla de nombres dibujadas */
+static uint16_t sky_pal[64];             /* la paleta convertida */
+static int sky_valid, sky_ready;         /* textura completa; se puede dibujar con ella */
+static int sky_wc, sky_hc, sky_nt_base, sky_bg;   /* celdas de ancho y alto, tabla (palabras), color de fondo */
+static int sky_hs, sky_vs;               /* scroll de la imagen */
+uint32_t vr_sky_cells, vr_sky_updates;
+
+static uint16_t md_color(uint16_t c)     /* como PicoDrawUpdateHighPal, RGB565 */
+{
+	uint32_t t = ((c & 0x000e) << 12) | ((c & 0x00e0) << 3) | ((c & 0x0e00) >> 7);
+	t |= (t >> 4) & 0x0841;
+	t |= ((t ^ 0x0841) & (t >> 3 | t >> 2) & 0x0841) << 1;
+	return (uint16_t) t;
+}
+
+static void sky_cell(int cx, int cy, uint16_t code)
+{
+	const uint16_t *pal = &sky_pal[(code >> 9) & 0x30];
+	uint16_t bg = sky_pal[sky_bg];
+	uint32_t addr = (code << 4) & 0x7ff0;
+	int wpx = sky_wc * 8;
+	for (int r = 0; r < 8; r++) {
+		int tr = (code & 0x1000) ? 7 - r : r;
+		uint32_t pack = PicoMem.vram[addr + tr * 2] | (uint32_t) PicoMem.vram[addr + tr * 2 + 1] << 16;
+		uint16_t px[8];
+		for (int i = 0; i < 8; i++) {
+			int k = (code & 0x0800) ? 7 - i : i;   /* volteo horizontal */
+			int sh = k < 4 ? 12 - 4 * k : 28 - 4 * (k - 4);
+			int t = (pack >> sh) & 15;
+			px[i] = t ? pal[t] : bg;
+		}
+		uint32_t *d = (uint32_t *) ((uint16_t *) sky_tex + (cy * 8 + r) * wpx + cx * 8);
+		const uint32_t *sp = (const uint32_t *) px;
+		d[0] = sp[0]; d[1] = sp[1]; d[2] = sp[2]; d[3] = sp[3];
+	}
+}
+
+/* tras un cuadro con imagen nueva, en carrera */
+static void sky_update(void)
+{
+	const uint8_t *reg = Pico.video.reg;
+	static const int sz[4] = { 32, 64, 0, 128 };
+	int wc = sz[reg[16] & 3], hc = sz[(reg[16] >> 4) & 3];
+	int nt = (reg[4] & 7) << 12, bg = reg[7] & 0x3f, full = !sky_valid;
+	uint8_t tile_dirty[2048], line_dirty[4] = { 0, 0, 0, 0 };
+
+	/* lo que no se dibuja así: scroll por líneas/celdas/columnas, sombra/brillo, entrelazado, H32, pantalla apagada */
+	sky_ready = 0;
+	if ((reg[11] & 7) || (reg[12] & 0x0e) || (reg[12] & 0x81) != 0x81 || !(reg[1] & 0x40) ||
+	    wc == 0 || hc == 0 || wc * hc > 4096 || wc * 8 > 1024 || hc * 8 > 1024) {
+		sky_valid = 0;
+		return;
+	}
+	if (wc != sky_wc || hc != sky_hc || nt != sky_nt_base || bg != sky_bg)
+		full = 1;
+	sky_wc = wc; sky_hc = hc; sky_nt_base = nt; sky_bg = bg;
+
+	for (int i = 0; i < 64; i++) {
+		uint16_t c = md_color(PicoMem.cram[i]);
+		if (c != sky_pal[i]) {
+			sky_pal[i] = c;
+			line_dirty[i >> 4] = 1;
+			if (i == bg) full = 1;
+		}
+	}
+	/* qué tiles cambiaron: solo los que usa la tabla de nombres (unos cientos de 2048) */
+	if (!full) {
+		static uint8_t used[2048];
+		memset(used, 0, sizeof(used));
+		memset(tile_dirty, 0, sizeof(tile_dirty));
+		for (int i = 0; i < wc * hc; i++)
+			used[PicoMem.vram[(nt + i) & 0x7fff] & 0x7ff] = 1;
+		for (int t = 0; t < 2048; t++)
+			if (used[t]) {
+				const uint32_t *a = (const uint32_t *) &PicoMem.vram[t * 16], *b = (const uint32_t *) &sky_vram[t * 16];
+				if ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+				    (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7])) {
+					tile_dirty[t] = 1;
+					memcpy(&sky_vram[t * 16], &PicoMem.vram[t * 16], 32);
+				}
+			}
+	}
+	for (int cy = 0; cy < hc; cy++)
+		for (int cx = 0; cx < wc; cx++) {
+			int i = cy * wc + cx;
+			uint16_t code = PicoMem.vram[(nt + i) & 0x7fff];
+			if (full || code != sky_nt[i] || tile_dirty[code & 0x7ff] || line_dirty[(code >> 13) & 3]) {
+				sky_nt[i] = code;
+				sky_cell(cx, cy, code);
+				vr_sky_cells++;
+			}
+		}
+	if (full)   /* (un tile que la tabla no usaba se compara contra esto la primera vez que se use) */
+		memcpy(sky_vram, PicoMem.vram, sizeof(sky_vram));
+	sky_hs = PicoMem.vram[((reg[13] & 0x3f) << 9) + 1] & 0x3ff;
+	sky_vs = PicoMem.vsram[1] & 0x7ff;
+	sky_valid = sky_ready = 1;
+	vr_sky_updates++;
+}
+
+/* las filas first..last (de la imagen visible) del plano B, a profundidad z */
+static void sky_rows(int first, int last, float z)
+{
+	pvr_poly_cxt_t cxt;
+	pvr_poly_hdr_t hdr;
+	pvr_vertex_t v;
+	float w = sky_wc * 8, h = sky_hc * 8;
+	float u0 = -sky_hs / w, u1 = (320 - sky_hs) / w;
+	float v0 = (first + sky_vs) / h, v1 = (last + 1 + sky_vs) / h;
+	float y0 = first * sy, y1 = (last + 1) * sy;
+
+	if (last < first)
+		return;
+	pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, sky_wc * 8, sky_hc * 8,
+		sky_tex, PVR_FILTER_NONE);
+	cxt.txr.uv_clamp = PVR_UVCLAMP_NONE;   /* se repite: el plano da la vuelta */
+	pvr_poly_compile(&hdr, &cxt);
+	pvr_prim(&hdr, sizeof(hdr));
+	v.argb = 0xFFFFFFFF;
+	v.oargb = 0;
+	v.z = z;
+	v.flags = PVR_CMD_VERTEX;
+	v.x = 0;   v.y = y0; v.u = u0; v.v = v0; pvr_prim(&v, sizeof(v));
+	v.x = 640; v.y = y0; v.u = u1; v.v = v0; pvr_prim(&v, sizeof(v));
+	v.x = 0;   v.y = y1; v.u = u0; v.v = v1; pvr_prim(&v, sizeof(v));
+	v.flags = PVR_CMD_VERTEX_EOL;
+	v.x = 640; v.y = y1; v.u = u1; v.v = v1; pvr_prim(&v, sizeof(v));
+}
+
+#ifdef VR_SKY_CHECK
+/* VR_CFLAGS=-DVR_SKY_CHECK: PicoDrive sigue pintando y cada imagen se compara con la textura, píxel a píxel, en las
+ * filas que pinta (no las de las franjas opacas) */
+uint32_t vr_sky_checked, vr_sky_diff, vr_sky_diff_rows;
+static void sky_check(void)
+{
+	if (!sky_ready)
+		return;
+	int w = sky_wc * 8, h = sky_hc * 8;
+	for (int y = 0; y < core_visible_lines && y < 224; y++) {
+		if (hud_row_opaque[y] && hud_shown)
+			continue;
+		const uint16_t *src = core_screen + (core_visible_top + y) * CORE_SCREEN_WIDTH;
+		const uint16_t *tex = (const uint16_t *) sky_tex + ((y + sky_vs) & (h - 1)) * w;
+		int bad = 0;
+		for (int x = 0; x < 320; x++)
+			bad += src[x] != tex[(x - sky_hs) & (w - 1)];
+		vr_sky_diff += bad;
+		vr_sky_diff_rows += bad != 0;
+		vr_sky_checked += 320;
+	}
+}
+#endif
+
+static void md_rows(int first, int last, float z)   /* el fondo de la Mega Drive: el plano B o la imagen de PicoDrive */
+{
+	if (sky_ready && vrde_sh2_off)
+		sky_rows(first, last, z);
+	else
+		screen_rows(first, last, z);
 }
 
 static uint32_t x32_argb(int index, uint32_t alpha)
@@ -481,13 +655,6 @@ static void fps_draw(void)
 }
 #endif
 
-/* PicoDrive no pinta las filas de la Mega Drive que tapa entera una franja opaca del HUD (carrera y demo) */
-static int md_scan_begin(unsigned int num)
-{
-	int y = (int) num - core_visible_top;
-	return y >= 0 && y < 224 && hud_row_opaque[y] && hud_shown;
-}
-
 static void video_frame(const hle_frame_t *frame)
 {
 	sx = 640.0f / 320.0f;
@@ -503,11 +670,11 @@ static void video_frame(const hle_frame_t *frame)
 	if (frame == NULL) {
 		screen_rows(0, core_visible_lines - 1, 1.0f);
 	} else {
-		screen_rows(0, core_visible_lines - 1, 1.0f);
+		md_rows(0, core_visible_lines - 1, 1.0f);
 		hle_polygons(frame, PVR_LIST_OP_POLY, 0);
 		/* fuera de la vista 3D, la imagen de PicoDrive por encima */
-		screen_rows(0, frame->view_top - 1, 100000.0f);
-		screen_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
+		md_rows(0, frame->view_top - 1, 100000.0f);
+		md_rows(frame->view_bottom + 1, core_visible_lines - 1, 100000.0f);
 	}
 #ifdef VR_FPS
 	fps_draw();   /* siempre, también en los menús */
@@ -663,7 +830,8 @@ int main(int argc, char **argv)
 		/* En los menús (SH-2 en marcha), igual: solo cuando el 32X acaba de cambiar de imagen (su FS), o como
 		 * mucho cada 3 cuadros (lo que cambie solo en la Mega Drive llega con ese retraso). El juego muestra
 		 * imágenes nuevas a 20-30 por segundo: así no se pintan dos veces las mismas. */
-		PicoScanBegin = vrde_sh2_off ? md_scan_begin : NULL;
+		if (!vrde_sh2_off)
+			sky_valid = sky_ready = 0;   /* al volver a carrera, la textura entera otra vez */
 		if (vrde_sh2_off)
 			PicoIn.skipFrame = !md_render_next;
 		else {
@@ -676,6 +844,12 @@ int main(int argc, char **argv)
 				menu_fs = fs;
 			}
 		}
+		/* frame_new: este cuadro trae imagen nueva. Con el cielo en el PowerVR, PicoDrive no pinta nada en carrera */
+		int frame_new = !PicoIn.skipFrame;
+#ifndef VR_SKY_CHECK
+		if (vrde_sh2_off && sky_ready)
+			PicoIn.skipFrame = 1;
+#endif
 		/* y de la Mega Drive solo el plano B (el cielo): el plano A y los sprites no se ven en carrera ni en la demo
 		 * (comprobado en PC en 9000 cuadros: las mismas pantallas sin ellos) */
 		if (vrde_sh2_off)
@@ -693,7 +867,15 @@ int main(int argc, char **argv)
 		}
 		th = timer_us_gettime64();
 		md_render_next = hle_on_frame_end() != NULL;
-		if (!PicoIn.skipFrame) {
+#ifdef VR_SKY_CHECK
+		if (frame_new && vrde_sh2_off)
+			sky_check();   /* lo que pintó PicoDrive en este cuadro, con el estado del final del anterior */
+#endif
+		/* el cielo del cuadro que viene: PicoDrive lo pintaría con el estado del VDP de ahora (el juego lo cambia en
+		 * el vblank, que va al final del cuadro emulado) */
+		if (md_render_next && vrde_sh2_off)
+			sky_update();
+		if (frame_new) {
 			draw_list = vrde_sh2_off ? hle_shown() : NULL;
 			if (hud_ready) {
 				hud_upload();
@@ -706,7 +888,7 @@ int main(int argc, char **argv)
 		/* Sin imagen nueva (PicoDrive no pintó: menús y carrera) no se manda escena al PowerVR: se queda la
 		 * anterior en pantalla y no se espera a que acabe. El ritmo lo pone el contador de vblanks (abajo). */
 		uint64_t tw;
-		if (PicoIn.skipFrame && !first_frame) {
+		if (!frame_new && !first_frame) {
 			tw = timer_us_gettime64();
 		} else {
 			pvr_wait_ready();
@@ -728,11 +910,18 @@ int main(int argc, char **argv)
 			vr_live.s_wait += (uint32_t) (tw - t2);
 			vr_live.s_video += (uint32_t) (t3 - tw);
 			vr_live.r_frames++;
+#ifdef VR_VDP_DEBUG
+			{   /* registros del VDP en carrera, y cuántas veces cambian la VRAM, la CRAM y el hscroll */
+				extern uint32_t vr_vdp_regs[32];
+				for (int i = 0; i < 24; i++) vr_vdp_regs[i] |= (uint32_t) Pico.video.reg[i] << 8 | Pico.video.reg[i];
+				vr_vdp_regs[24] = PicoMem.vsram[0] | PicoMem.vsram[1] << 16;
+			}
+#endif
 		}		else if (vr_live.frames > 600) {   /* sin los logos del arranque */
 			vr_live.m_frames++;
 			vr_live.s_menu += (uint32_t) (t3 - t0);
 			vr_live.m_core += (uint32_t) (tc - t0);
-			vr_live.m_drawn += !PicoIn.skipFrame;
+			vr_live.m_drawn += frame_new;
 		}
 
 		vr_live.emu_us = (uint32_t) (t1 - t0);

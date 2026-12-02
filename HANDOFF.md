@@ -130,6 +130,21 @@ entera una franja opaca del HUD (`hud_row_opaque`, `md_scan_begin`). Ganancia pe
 carrera 13,46 -> 13,23). Lo que queda grande: el cielo con el PowerVR (mosaico del plano B), el 68000 en
 ensamblador, o simplificar el sonido. Imagen MD5 e9c986aa…, en la carpeta del usuario, sin subir ni probar en placa.
 
+**El cielo con el PowerVR (2026-12-02):** en carrera el VDP está fijo: scroll de pantalla entera (reg 11 = 0),
+plano B de 128x32 celdas en C000 (reg 4 = 6, reg 16 = 3), hscroll en EC00 (reg 13 = 3B), H40 sin sombra/brillo
+(reg 12 = 81), color de fondo 0. Ahora PicoDrive no pinta nada en carrera: el plano B está en una textura RGB565 de
+1024x256 que `sky_update` rehace por celdas (entrada de la tabla, tile usado o línea de paleta cambiados; solo se
+comparan los tiles que usa la tabla) y `sky_rows` lo dibuja con un rectángulo (UV repetida, scroll de la imagen).
+Se captura al final del cuadro anterior al de la imagen (el juego cambia scroll y paleta en el vblank, al final del
+cuadro emulado). Colores como `PicoDrawUpdateHighPal` (RGB565 con el escalón no lineal). Si el VDP sale de ese modo,
+pinta PicoDrive (`sky_ready = 0`). Comprobado con `VR_CFLAGS=-DVR_SKY_CHECK` (PicoDrive sigue pintando y se compara
+cada imagen): **0 píxeles distintos de 86 millones** en una carrera. Flycast: carrera 15,4 -> **13,1 ms** por cuadro
+(núcleo 13,2 -> 10,8; el contador marca 59-60).
+**Error de la tanda anterior, corregido:** el salto de las filas bajo las franjas del HUD (`PicoScanBegin`) movía la
+imagen: PicoDrive no avanza su búfer en las líneas saltadas, así que todo subía 16 filas (cielo 16 filas más alto en la
+imagen e9c986aa). Quitado. Imagen MD5 897ee8a4…, **subida a la .251** (comprobado el MD5), sin probar en placa.
+`vr_live` en `0x8c107ee0`.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).
