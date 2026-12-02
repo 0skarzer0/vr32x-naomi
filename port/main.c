@@ -13,6 +13,7 @@
 #include <dc/spu.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #include "pico/pico_int.h"
 #include "platform/common/input_pico.h"
@@ -747,34 +748,108 @@ static uint32_t x32_argb(int index, uint32_t alpha)
 	return alpha << 24 | (r | r >> 5) << 16 | (g | g >> 5) << 8 | (b | b >> 5);
 }
 
-/* los polígonos de una lista (opacos o tramados) como abanicos de triángulos */
+/* Polígonos pequeños engordados medio píxel de consola. El relleno de los SH-2 (vrde src/sh2raster.c) pinta cada
+ * línea con sus dos extremos incluidos y una línea de más abajo: cubre el polígono más ~medio píxel por cada lado.
+ * En los grandes no se nota, pero las partículas (chispas, hierba, humo) vistas de lejos (vistas altas) miden 1-4
+ * píxeles: el PowerVR, que pinta solo lo cubierto de verdad, las dejaba en rayas sueltas o no las pintaba, y las
+ * planas (área 0) desaparecían. Solo los pequeños: en los grandes, engordar hace que el de delante se coma el
+ * borde del de detrás (vrde, EXPAND) y cuesta CPU. */
+#ifndef VR_NOEXPAND
+#define SMALL_POLYGON 12.0f   /* píxeles de consola, de alto y de ancho */
+#else
+#define SMALL_POLYGON -1.0f   /* prueba: sin engordar (como antes) */
+#endif
+#define SMALL_EXPAND  0.5f
+
+/* el polígono convexo x, y (n vértices) movido `e` hacia fuera; devuelve los vértices de out (hasta 2n) */
+static int expand_small(const float *x, const float *y, int n, float e, float *ox, float *oy)
+{
+	float area = 0, nx[4], ny[4];
+	for (int i = 0; i < n; i++) {
+		int j = (i + 1) % n;
+		area += x[i] * y[j] - x[j] * y[i];
+	}
+	if (fabsf(area) < 0.01f) {
+		/* plano (una línea o un punto): un rectángulo de 2e de grueso a lo largo de sus dos vértices más lejanos */
+		int a = 0, b = 0;
+		float best = -1;
+		for (int i = 0; i < n; i++)
+			for (int j = i + 1; j < n; j++) {
+				float d = (x[j] - x[i]) * (x[j] - x[i]) + (y[j] - y[i]) * (y[j] - y[i]);
+				if (d > best) { best = d; a = i; b = j; }
+			}
+		float len = sqrtf(best), dx = 1, dy = 0;
+		if (len > 1e-3f) { dx = (x[b] - x[a]) / len; dy = (y[b] - y[a]) / len; }
+		float ux = dx * e, uy = dy * e, px = -dy * e, py = dx * e;   /* a lo largo y de través */
+		ox[0] = x[a] - ux + px; oy[0] = y[a] - uy + py;
+		ox[1] = x[b] + ux + px; oy[1] = y[b] + uy + py;
+		ox[2] = x[b] + ux - px; oy[2] = y[b] + uy - py;
+		ox[3] = x[a] - ux - px; oy[3] = y[a] - uy - py;
+		return 4;
+	}
+	float out = area > 0 ? 1 : -1;
+	for (int i = 0; i < n; i++) {   /* la normal hacia fuera de cada lado */
+		int j = (i + 1) % n;
+		float dx = x[j] - x[i], dy = y[j] - y[i], len = sqrtf(dx * dx + dy * dy);
+		nx[i] = len > 0 ? out * dy / len : 0;
+		ny[i] = len > 0 ? -out * dx / len : 0;
+	}
+	int m = 0;
+	for (int i = 0; i < n; i++) {
+		int before = (i + n - 1) % n;
+		float dot = 1 + nx[before] * nx[i] + ny[before] * ny[i];
+		if (dot > 0.5f) {   /* la esquina, donde se cruzan los dos lados movidos */
+			ox[m] = x[i] + (nx[before] + nx[i]) * (e / dot);
+			oy[m] = y[i] + (ny[before] + ny[i]) * (e / dot);
+			m++;
+		} else {            /* esquina aguda (o lado de longitud 0): cortada, un vértice en cada lado */
+			ox[m] = x[i] + nx[before] * e; oy[m] = y[i] + ny[before] * e; m++;
+			ox[m] = x[i] + nx[i] * e;      oy[m] = y[i] + ny[i] * e;      m++;
+		}
+	}
+	return m;
+}
+
+/* los polígonos de una lista (opacos o tramados) como tiras de triángulos */
 static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
 {
 	pvr_poly_cxt_t cxt;
 	pvr_poly_hdr_t hdr;
-	pvr_vertex_t v;
 
 	pvr_poly_cxt_col(&cxt, list);
 	cxt.gen.shading = PVR_SHADE_FLAT;
 	cxt.gen.culling = PVR_CULLING_NONE;
 	pvr_poly_compile(&hdr, &cxt);
 	pvr_prim(&hdr, sizeof(hdr));
-	(void) v;
 	for (int i = 0; i < frame->count; i++) {
 		const hle_polygon_t *p = &frame->polygons[i];
-		int n = p->vertex_count, order[4] = { 1, 2, 0, 3 };   /* abanico 0-1-2, 0-2-3 como tira 1-2-0-3 */
+		int n = p->vertex_count;
+		float x[4], y[4], ex[8], ey[8], *vx = x, *vy = y;
+		float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
 
 		if (((p->colour & 2) != 0) != dithered || p->drawn_with == HLE_EXACT_VERTICES_ONLY || n < 3)
 			continue;
 		uint32_t argb = x32_argb(p->colour >> 8, dithered ? 0x80 : 0xFF);
 		float z = 2.0f + i;
-		for (int k = 0; k < n; k++) {
+		for (int k = 0; k < n; k++) {   /* centro del píxel de consola, y hacia abajo */
+			x[k] = 160 + p->x[k] + 0.5f;
+			y[k] = 112 - p->y[k] + 0.5f;
+			x0 = fminf(x0, x[k]); x1 = fmaxf(x1, x[k]);
+			y0 = fminf(y0, y[k]); y1 = fmaxf(y1, y[k]);
+		}
+		if (x1 - x0 <= SMALL_POLYGON && y1 - y0 <= SMALL_POLYGON) {
+			n = expand_small(x, y, n, SMALL_EXPAND, ex, ey);
+			vx = ex;
+			vy = ey;
+		}
+		/* el polígono convexo como tira en zigzag: 0, 1, n-1, 2, n-2... */
+		for (int k = 0, lo = 1, hi = n - 1; k < n; k++) {
+			int c = k == 0 ? 0 : (k & 1) ? lo++ : hi--;
 			/* directo a las store queues (pvr_dr), sin la copia de pvr_prim */
 			pvr_vertex_t *d = pvr_dr_target();
-			int c = order[k];
 			d->flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-			d->x = (160 + p->x[c] + 0.5f) * sx;
-			d->y = (112 - p->y[c] + 0.5f) * sy;
+			d->x = vx[c] * sx;
+			d->y = vy[c] * sy;
 			d->z = z;
 			d->u = d->v = 0;
 			d->argb = argb;
@@ -901,6 +976,9 @@ uint32_t vr_viewlog[128];
 static uint16_t autopad(uint32_t frame)
 {
 	static const struct { uint32_t from, to; uint16_t buttons; } steps[] = {
+#ifdef VR_AUTOVIEW
+		{ 1900, 1910, 1 << GBTN_B | 1 << GBTN_Z },   /* vista aérea antes de salir a la hierba (2000-2040) */
+#endif
 		{ 500, 506, 1 << GBTN_START }, { 900, 906, 1 << GBTN_START }, { 1100, 1106, 1 << GBTN_START },
 		{ 1200, 1206, 1 << GBTN_START },
 		{ 1700, 2000, 1 << GBTN_B }, { 2000, 2040, 1 << GBTN_B | 1 << GBTN_LEFT }, { 2040, 2400, 1 << GBTN_B },
@@ -909,7 +987,9 @@ static uint16_t autopad(uint32_t frame)
 		/* prueba del cambio de vista: C y luego Y, con el acelerador pisado */
 		{ 2700, 2710, 1 << GBTN_B | 1 << GBTN_C }, { 2710, 3000, 1 << GBTN_B },
 		{ 3000, 3010, 1 << GBTN_B | 1 << GBTN_C }, { 3010, 3300, 1 << GBTN_B },
-		{ 3300, 3310, 1 << GBTN_B | 1 << GBTN_Y }, { 3310, 0xFFFFFFFF, 1 << GBTN_B },
+		{ 3300, 3310, 1 << GBTN_B | 1 << GBTN_Z }, { 3310, 3400, 1 << GBTN_B },
+		/* vista aérea y a la hierba: las partículas desde arriba */
+		{ 3400, 3600, 1 << GBTN_B | 1 << GBTN_LEFT }, { 3600, 0xFFFFFFFF, 1 << GBTN_B },
 #else
 		{ 2700, 0xFFFFFFFF, 1 << GBTN_B },
 #endif
@@ -1202,6 +1282,14 @@ int main(int argc, char **argv)
 			tw = timer_us_gettime64();
 			video_frame(draw_list);
 			first_frame = 0;
+#ifdef VR_FREEZE
+			/* prueba: congela la imagen en el cuadro VR_FREEZE (para comparar capturas de dos imágenes) */
+			if (vr_live.frames >= VR_FREEZE && draw_list != NULL)
+				for (;;) {
+					pvr_wait_ready();
+					video_frame(draw_list);
+				}
+#endif
 		}
 		t3 = timer_us_gettime64();
 		if (vrde_sh2_off) {

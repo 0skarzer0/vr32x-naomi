@@ -194,6 +194,16 @@ lógico $400 y deja la vista 1; Y la pasa a 2). Ojo: con el piloto automático F
 100 s. **Menús:** acelerador = A (entrar), freno = B (volver), a petición del usuario; en carrera (`vrde_sh2_off`)
 acelerador = B, freno = A. Imagen MD5 6abfd29f… en la .251 y lanzada; **sin probar en placa**.
 
+**Partículas en las vistas altas (2026-12-02):** el usuario: chispas y hierba bien en la vista trasera, "como
+rayas" en la inclinada y la aérea. Causa probable: el relleno de los SH-2 (vrde `src/sh2raster.c`) incluye los dos
+extremos de cada línea y una línea de más (cubre ~medio píxel más por cada lado); el PowerVR solo lo cubierto, y de
+lejos las partículas miden 1-4 píxeles (las planas, área 0, desaparecían). `hle_polygons` engorda ahora 0,5 píxeles de
+consola los polígonos de hasta 12×12 (`expand_small`, como `expand_polygon` de vrde; los planos, como rectángulo de
+1 píxel de grueso) y manda cada polígono como tira en zigzag (hasta 8 vértices). En Flycast, cuadro congelado con
+`VR_CFLAGS="-DVR_AUTOPAD -DVR_AUTOVIEW -DVR_FREEZE=2035"` (vista aérea, entrando en la hierba; `-DVR_NOEXPAND` para
+el antes): la hierba sale entera detrás del coche en vez de restos sueltos; lo grande no cambia. Imagen MD5
+51658bf2… en la .251 y lanzada; **sin probar en placa**.
+
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
 `fminf`/`fmaxf`/`ceilf` son llamadas a la biblioteca en este compilador, con `fpclassify`: no usarlas en bucles).
