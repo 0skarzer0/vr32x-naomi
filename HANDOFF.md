@@ -175,8 +175,9 @@ YM2612/SN76489 de PicoDrive y su mezcla, DAC incluido: los tambores de la músic
 un byte por cuadro estéreo, estado del decodificador en el bucle), `build_music.py` (tabla y `MUSIC.BIN`, 14 MB).
 `MUSIC=pack.zip` en `build_vr.sh` lo mete en el disco. En la NAOMI: hilo de sonido lee por delante 4 KB del disco
 (NetDIMM) a un anillo de 32 KB, decodifica y suma a la salida de PicoDrive; pausa del driver = música parada. Flycast:
-núcleo de carrera 10,8 -> **7,1 ms**. Imagen MD5 021c67b5… (11,4 MB) subida a la .251 con el nombre normal y lanzada;
-**sin probar en placa ni escuchada**.
+núcleo de carrera 10,8 -> **7,1 ms**. Imagen MD5 021c67b5… (11,4 MB) en la .251 con el nombre normal. **Probada en
+placa (2026-12-02):** el usuario: "funciona estupendamente", la da por versión 1.0. Música: la del pack de 32X (no
+la de Model 1, que es otro chip, YMW258, y otras pistas).
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
