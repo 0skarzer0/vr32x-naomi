@@ -212,8 +212,20 @@ completa (16-207: carrera y demo), en `hud_compose` el color 1 de las franjas (e
 borde), y debajo el plano B; arriba el plano B es negro, así que sus filas 16-63 se estiran a 0-63 (`SKY_STRETCH`,
 `md_rows_from`). Si la vista no está completa (transiciones, la demo al cerrarse), franjas negras con `black_rows`.
 `-DVR_KEEP_BORDERS` deja las del original. Comprobado en Flycast con `VR_FREEZE` 1850 (trasera, junto al box) y 2035
-(aérea): sin huecos. Imagen MD5 6c53ed4b… en la .251 y lanzada; **sin probar en placa** (pendiente: árboles o carteles
-que el juego descarte arriba, el cierre de la demo).
+(aérea): sin huecos. Imagen MD5 6c53ed4b…. **Probado en placa: "genial, sin cortes arriba ni abajo".**
+
+**HUD pegado a los bordes y cámara más cerca (2026-12-02, a petición del usuario):** sin franjas, lo de arriba
+(POSITION, TIME, LAP TIME, cuentarrevoluciones) sube 16 líneas y lo de abajo (SPEED, nombre del circuito) baja 16; el
+mapa no se mueve. Cada gráfico entero: `vrde_hud_mask` guarda ahora la entrada de la lista del HUD + 1 que escribió
+cada byte (`vrde_hud_item` en pico/32x/32x.c, 0x80 la ventana de la demo); `hud_compose_moved` saca la caja de cada uno
+y `hud_item_shift` decide (arriba si acaba en la fila 135 o antes y empieza en la 50 o antes o acaba antes de la
+columna 96; abajo si empieza en la 170 o después). Medido en Flycast: textos filas 24-45, cuentarrevoluciones 57-129
+columnas 11-85, abajo 178-200, marca del mapa ~105-118 columnas 250-266. La aguja (polígonos del HUD del HLE con
+`hud_anchor` < 0) sube en `hle_polygons`. Cámara: `hle_camera_scale` (parche en hle.c, `camera_position`) escala el
+desplazamiento de la cámara respecto al coche; 240/256 (`VR_CAMERA_SCALE`), no con la cámara dentro del coche ni con la
+fija (flag 2). Ojo: `wsl_build.sh` rehace `~/vr-build/vrde` desde `port/vrde-naomi.patch`: regenerar el parche antes
+de compilar. Comprobado en Flycast (`VR_FREEZE` 1745 y 1850). Imagen MD5 a572a7b8… en la carpeta del usuario; la
+.251 no respondía (apagada): **sin subir ni probar en placa**.
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,

@@ -437,6 +437,112 @@ static uint16_t argb1555(uint16_t p)   /* de BGR555 del 32X */
 	return 0x8000 | (p & 31) << 10 | ((p >> 5) & 31) << 5 | ((p >> 10) & 31);
 }
 
+/* una fila de franja (fuera de la vista) desde el framebuffer, por su tabla de líneas */
+static void hud_band_row(const uint16_t *dram, const uint16_t *pal, int y)
+{
+	unsigned start = dram[y] * 2u;   /* la tabla de líneas, en palabras */
+	int opaque = 1;
+	for (int x = 0; x < 320; x++) {
+		unsigned off = (start + x) & 0x1FFFF;
+		uint16_t w = dram[off >> 1];
+		int index = (off & 1) ? (w & 0xFF) : (w >> 8);
+		uint16_t pc = pal[index];
+		/* el negro de la franja (color 1) transparente: debajo va el 3D o, si no, negro (video_frame) */
+		hud_image[y][x] = ((pc & 0x8000) && index != 1) || vrde_hud_mask[off] ? argb1555(pc) : 0;
+		opaque &= hud_image[y][x] != 0;
+	}
+	hud_row_opaque[y] = opaque;
+	hud_image_rows[y] = 1;
+	hud_dirty[y] = 1;
+}
+
+/* ---- el HUD pegado a los bordes (sin franjas) ----
+ * Sin franjas negras, lo de arriba (POSITION, TIME, LAP TIME y el cuentarrevoluciones) sube 16 líneas y lo de abajo
+ * (SPEED, el nombre del circuito) baja 16: a la misma distancia del borde de la pantalla que antes del de la vista.
+ * Cada gráfico se mueve entero: vrde_hud_mask guarda qué entrada de la lista del HUD escribió cada byte
+ * (vrde_hud_item, pico/32x/32x.c), y su caja decide (en una carrera, filas 24-45 los textos, 57-129 y columnas
+ * 11-85 el cuentarrevoluciones, 178-200 abajo). El mapa (derecha, filas ~60-190) y lo del centro (GO!, avisos) no se
+ * mueven. La aguja del cuentarrevoluciones es del HLE: sube con él (hle_polygons). */
+#define HUD_SHIFT 16
+#ifndef VR_CAMERA_SCALE
+#define VR_CAMERA_SCALE 240   /* /256: la cámara de fuera, un 6 % más cerca del coche (a petición del usuario) */
+#endif
+static int hud_move;   /* video_frame: la última imagen va sin franjas */
+
+static int hud_item_shift(int y0, int y1, int x1)
+{
+	if (y1 <= 135 && (y0 <= 50 || x1 < 96))
+		return -HUD_SHIFT;
+	if (y0 >= 170)
+		return HUD_SHIFT;
+	return 0;
+}
+
+static void hud_compose_moved(const uint16_t *dram, const uint16_t *pal, int lines)
+{
+	static uint16_t bx0[256], bx1[256], by0[256], by1[256];
+	int8_t shift[256];
+
+	for (int k = 0; k < 256; k++) {
+		bx0[k] = by0[k] = 0xFFFF;
+		bx1[k] = by1[k] = 0;
+	}
+	/* la caja de cada gráfico */
+	for (int y = VIEW_TOP; y <= VIEW_BOTTOM && y < lines; y++) {
+		if (!vrde_hud_rows[y])
+			continue;
+		const uint32_t *mask4 = (const uint32_t *) &vrde_hud_mask[FB_LINE(y)];
+		for (int x = 0; x < 320; x += 4) {
+			if (mask4[x >> 2] == 0)
+				continue;
+			for (int k = x; k < x + 4; k++) {
+				int item = vrde_hud_mask[FB_LINE(y) + k];
+				if (!item)
+					continue;
+				if (k < bx0[item]) bx0[item] = k;
+				if (k > bx1[item]) bx1[item] = k;
+				if (y < by0[item]) by0[item] = y;
+				if (y > by1[item]) by1[item] = y;
+			}
+		}
+	}
+	for (int k = 0; k < 256; k++)
+		shift[k] = k >= 1 && k <= 32 && by1[k] ? hud_item_shift(by0[k], by1[k], bx1[k]) : 0;
+
+	/* todo de nuevo: lo que había, fuera; las franjas; el HUD en su sitio nuevo */
+	for (int y = 0; y < lines; y++)
+		if (hud_image_rows[y]) {
+			memset(hud_image[y], 0, sizeof(hud_image[y]));
+			hud_image_rows[y] = 0;
+			hud_dirty[y] = 1;
+		}
+	for (int y = 0; y < lines; y++)
+		if (y < VIEW_TOP || y > VIEW_BOTTOM)
+			hud_band_row(dram, pal, y);
+	for (int y = VIEW_TOP; y <= VIEW_BOTTOM && y < lines; y++) {
+		if (!vrde_hud_rows[y])
+			continue;
+		const uint32_t *mask4 = (const uint32_t *) &vrde_hud_mask[FB_LINE(y)];
+		for (int x = 0; x < 320; x += 4) {
+			if (mask4[x >> 2] == 0)
+				continue;
+			for (int k = x; k < x + 4; k++) {
+				unsigned off = FB_LINE(y) + k;
+				int item = vrde_hud_mask[off];
+				if (!item)
+					continue;
+				int dy = y + shift[item];
+				if (dy < 0 || dy >= lines)
+					continue;
+				uint16_t w = dram[off >> 1];
+				hud_image[dy][k] = argb1555(pal[(off & 1) ? (w & 0xFF) : (w >> 8)]);
+				hud_image_rows[dy] = 1;
+				hud_dirty[dy] = 1;
+			}
+		}
+	}
+}
+
 /* la imagen del HUD y de las franjas desde el framebuffer que acaba de escribir el maestro */
 static void hud_compose(void)
 {
@@ -444,29 +550,32 @@ static void hud_compose(void)
 	const uint16_t *pal = Pico32xMem->pal;
 	int lines = core_visible_lines < 224 ? core_visible_lines : 224;
 
-	static int border_age = 1000;
+	static int border_age = 1000, was_moved;
 	int borders = ++border_age >= 20;
 
+	if (hud_move) {
+		hud_compose_moved(dram, pal, lines);
+		was_moved = 1;
+		hud_ready = 1;
+		return;
+	}
+	if (was_moved) {   /* vuelta al HUD en su sitio: todo de nuevo */
+		for (int y = 0; y < lines; y++)
+			if (hud_image_rows[y]) {
+				memset(hud_image[y], 0, sizeof(hud_image[y]));
+				hud_image_rows[y] = 0;
+				hud_dirty[y] = 1;
+			}
+		was_moved = 0;
+		borders = 1;
+	}
 	if (borders)
 		border_age = 0;
 	for (int y = 0; y < lines; y++) {
 		if (y < VIEW_TOP || y > VIEW_BOTTOM) {
 			if (!borders && !vrde_hud_rows[y])
 				continue;   /* lo que dejó el juego no cambia; el HUD que escribe aquí, sí */
-			unsigned start = dram[y] * 2u;   /* la tabla de líneas, en palabras */
-			int opaque = 1;
-			for (int x = 0; x < 320; x++) {
-				unsigned off = (start + x) & 0x1FFFF;
-				uint16_t w = dram[off >> 1];
-				int index = (off & 1) ? (w & 0xFF) : (w >> 8);
-				uint16_t pc = pal[index];
-				/* el negro de la franja (color 1) transparente: debajo va el 3D o, si no, negro (video_frame) */
-				hud_image[y][x] = ((pc & 0x8000) && index != 1) || vrde_hud_mask[off] ? argb1555(pc) : 0;
-				opaque &= hud_image[y][x] != 0;
-			}
-			hud_row_opaque[y] = opaque;
-			hud_image_rows[y] = 1;
-			hud_dirty[y] = 1;
+			hud_band_row(dram, pal, y);
 			continue;
 		}
 		if (!vrde_hud_rows[y]) {
@@ -848,9 +957,11 @@ static void hle_polygons(const hle_frame_t *frame, int list, int dithered)
 			continue;
 		uint32_t argb = x32_argb(p->colour >> 8, dithered ? 0x80 : 0xFF);
 		float z = 2.0f + i;
+		/* la aguja del cuentarrevoluciones (HUD del HLE, a la izquierda) sube con él sin franjas (hud_move) */
+		float dy = hud_move && i >= frame->hud_first && p->hud_anchor < 0 ? -HUD_SHIFT : 0;
 		for (int k = 0; k < n; k++) {   /* centro del píxel de consola, y hacia abajo */
 			x[k] = 160 + p->x[k] + 0.5f;
-			y[k] = 112 - p->y[k] + 0.5f;
+			y[k] = 112 - p->y[k] + 0.5f + dy;
 			x0 = fminf(x0, x[k]); x1 = fmaxf(x1, x[k]);
 			y0 = fminf(y0, y[k]); y1 = fmaxf(y1, y[k]);
 		}
@@ -995,8 +1106,10 @@ static void video_frame(const hle_frame_t *frame)
 	pvr_scene_begin();
 	pvr_list_begin(PVR_LIST_OP_POLY);
 	if (frame == NULL) {
+		hud_move = 0;
 		screen_rows(0, core_visible_lines - 1, 1.0f);
 	} else {
+		hud_move = fills_borders(frame);
 		if (fills_borders(frame)) {
 			/* el plano B es negro encima de la vista (líneas 0-15): sus filas de cielo 16-63 estiradas a 0-63 */
 			md_rows_from(0, SKY_STRETCH - 1, VIEW_TOP, SKY_STRETCH - 1, 1.0f);
@@ -1218,6 +1331,10 @@ int main(int argc, char **argv)
 #endif
 	/* carrera y demo sin SH-2: el maestro falso (pico/32x/memory.c) y el HLE */
 	vrde_sh2_off_enable = 1;
+	{   /* la cámara de fuera del coche, un poco más cerca de él (hle.c, hle_camera_scale) */
+		extern int hle_camera_scale;
+		hle_camera_scale = VR_CAMERA_SCALE;
+	}
 #ifdef VR_SH2_ON
 	vrde_sh2_off_enable = 0;   /* prueba: la carrera con los SH-2 */
 #endif
