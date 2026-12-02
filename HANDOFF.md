@@ -142,8 +142,13 @@ cada imagen): **0 píxeles distintos de 86 millones** en una carrera. Flycast: c
 (núcleo 13,2 -> 10,8; el contador marca 59-60).
 **Error de la tanda anterior, corregido:** el salto de las filas bajo las franjas del HUD (`PicoScanBegin`) movía la
 imagen: PicoDrive no avanza su búfer en las líneas saltadas, así que todo subía 16 filas (cielo 16 filas más alto en la
-imagen e9c986aa). Quitado. Imagen MD5 897ee8a4…, **subida a la .251** (comprobado el MD5), sin probar en placa.
+imagen e9c986aa). Quitado. Imagen MD5 897ee8a4…, **subida a la .251** (comprobado el MD5).
 `vr_live` en `0x8c107ee0`.
+**En placa (2026-12-02, contador de la imagen 897ee8a4, visto por el usuario):** carrera **60** cuadros/s, bajando a
+48-50 al pasar los puntos de control; menús: selección de modo 28-30, de circuito 22-24, de coche 22-24, resultados al
+acabar (sin 3D) 23-25. Lanzar desde la Pi sin la web: `setsid nohup python3 /sbin/piforce/wipiloader.py
+dc-vr32x_dc2naomict.bin.gz 10.0.0.4 relayoff hackon crazy-taxi generic-driving-no-ffb-support &` (deja en marcha el
+`dc2naomi_vmu.py watch` del juego anterior si lo había: matarlo).
 
 **Probado y descartado:** no pintar el cielo en las filas que tapa el 3D. Debajo del horizonte el suelo gris es la
 propia capa de Mega Drive, no polígonos: solo ~50 de 192 filas quedaban tapadas, y calcularlo costaba más (además,
