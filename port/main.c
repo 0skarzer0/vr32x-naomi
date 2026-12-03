@@ -249,6 +249,24 @@ nope:
 	mus_n = 0;
 }
 
+/* Modo espejo siempre disponible: el código Game Genie RE0T-C6TG (ROM de EE. UU.: $012D06 = $4E71) cambia por un
+ * NOP el "beq" que sigue a "tst.b ($FDA8).w" (el indicador de "espejo desbloqueado", que no se guarda) en la
+ * pantalla de modos: a la derecha de Options sale siempre "Virtua Racing" al revés. */
+#define MIRROR_AT 0x012d02
+static void mirror_patch_rom(void)
+{
+	static const uint8_t orig[6] = { 0x4a, 0x38, 0xfd, 0xa8, 0x67, 0x48 };   /* tst.b ($FDA8).w; beq.s */
+	int i;
+
+	for (i = 0; i < 6; i++)
+		if (Pico.rom[(MIRROR_AT + i) ^ 1] != orig[i]) {
+			printf("vr: la ROM no es la esperada: sin modo espejo fijo\n");
+			return;
+		}
+	Pico.rom[(MIRROR_AT + 4) ^ 1] = 0x4e;   /* nop */
+	Pico.rom[(MIRROR_AT + 5) ^ 1] = 0x71;
+}
+
 /* hilo de sonido: pedidos y lectura por delante */
 static void music_service(void)
 {
@@ -1157,6 +1175,17 @@ static uint16_t autopad(uint32_t frame)
 #ifdef VR_AUTOVIEW
 		{ 1900, 1910, 1 << GBTN_B | 1 << GBTN_Z },   /* vista aérea antes de salir a la hierba (2000-2040) */
 #endif
+#ifdef VR_AUTOMIRROR
+		/* prueba del modo espejo: a la derecha en la pantalla de modos hasta "Virtua Racing" al revés (en Flycast
+		 * algunas pulsaciones se pierden: las de 640 y 720 no llegan) y a correr en espejo */
+		{ 500, 506, 1 << GBTN_START },
+		{ 640, 660, 1 << GBTN_RIGHT }, { 720, 740, 1 << GBTN_RIGHT }, { 800, 820, 1 << GBTN_RIGHT },
+		{ 880, 900, 1 << GBTN_RIGHT }, { 960, 980, 1 << GBTN_RIGHT }, { 1040, 1060, 1 << GBTN_RIGHT },
+		{ 1120, 1140, 1 << GBTN_RIGHT },
+		{ 1400, 1406, 1 << GBTN_START }, { 1600, 1606, 1 << GBTN_START }, { 1700, 1706, 1 << GBTN_START },
+		{ 1800, 1806, 1 << GBTN_START }, { 2300, 0xFFFFFFFF, 1 << GBTN_B },
+		{ 0, 0xFFFFFFFF, 0 },
+#endif
 		{ 500, 506, 1 << GBTN_START }, { 900, 906, 1 << GBTN_START }, { 1100, 1106, 1 << GBTN_START },
 		{ 1200, 1206, 1 << GBTN_START },
 		{ 1700, 2000, 1 << GBTN_B }, { 2000, 2040, 1 << GBTN_B | 1 << GBTN_LEFT }, { 2040, 2400, 1 << GBTN_B },
@@ -1352,6 +1381,7 @@ int main(int argc, char **argv)
 	if (mus_n)
 		music_patch_rom();
 #endif
+	mirror_patch_rom();
 	audio_init();
 	vr_live.stage = 4;
 

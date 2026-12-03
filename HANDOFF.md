@@ -272,6 +272,20 @@ Ver `tools/scan_rom.py` y docs/diseno.md: código SH-2 en ROM `0x20000` (48 KB) 
 
 ## Siguientes pasos
 
+**Modo espejo siempre disponible (2026-12-03):** el juego lo desbloquea al ganar los 5 circuitos (indicador $FFFDA8,
+que no se guarda). `mirror_patch_rom` (main.c) aplica al cargar el código Game Genie RE0T-C6TG de la ROM de EE. UU.
+($012D06 = NOP en el `beq` tras `tst.b ($FDA8).w`): a la derecha de Options sale "Virtua Racing" al revés. Comprobado
+en Flycast (`VR_CFLAGS="-DVR_AUTOPAD -DVR_AUTOMIRROR"`: la sexta opción y una carrera en espejo bien dibujada).
+Imagen MD5 79bc715f… en la .251, **sin probar en placa**.
+
+**Fallo conocido, sin arreglar: el título.** Al pulsar START en la demo, la ventana azul del título se cierra sobre
+el 3D pero se queda abierta una franja en medio con la última imagen de la demo. Pasa igual con `-DVR_KEEP_BORDERS`:
+no viene de quitar las franjas. Con los SH-2 parados la Mega Drive solo se pinta al llegar imagen 3D nueva
+(`PicoIn.skipFrame = !md_render_next`) y el 3D se dibuja encima de la Mega Drive en toda la ventana de la demo; al
+cerrarse, el juego deja de mandar 3D. Probado y descartado: repintar la Mega Drive sin 3D tras 6 cuadros (con y sin
+plano A y sprites) deja solo el cielo del plano B, también entre demos. Falta saber qué hay en el 32X en ese momento
+(con los SH-2 en marcha, qué escribe el maestro en el framebuffer al cerrar la ventana).
+
 **Versión 1.1 (2026-12-02, etiqueta v1.1):** sin franjas negras, letreros pegados a los bordes, cámara un 6 % más
 cerca y sin contador de cuadros (release sin `-DVR_FPS`; imagen MD5 8b002e70… en la .251). Probada en placa.
 
