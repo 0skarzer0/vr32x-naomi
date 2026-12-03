@@ -280,7 +280,7 @@ En placa (79bc715f…) los circuitos salían bien invertidos pero el volante iba
 izquierda por derecha en la cruceta (bit 7 de $FFFDA8, `read_direction` de analog.c), pero el volante analógico de
 vrde escribe el objetivo de dirección directamente y no pasaba por ahí. `pad_read` invierte ahora el stick cuando
 ese bit está puesto (la repetición guarda el valor ya invertido, así que cuadra). Imagen MD5 55b3096e… en la .251,
-**volante en espejo sin probar en placa**.
+**probado en placa** (2026-12-03): circuito invertido y volante correcto.
 
 **Fallo conocido, sin arreglar: el título.** Al pulsar START en la demo, la ventana azul del título se cierra sobre
 el 3D pero se queda abierta una franja en medio con la última imagen de la demo. Pasa igual con `-DVR_KEEP_BORDERS`:
