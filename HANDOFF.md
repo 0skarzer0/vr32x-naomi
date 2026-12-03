@@ -276,7 +276,11 @@ Ver `tools/scan_rom.py` y docs/diseno.md: código SH-2 en ROM `0x20000` (48 KB) 
 que no se guarda). `mirror_patch_rom` (main.c) aplica al cargar el código Game Genie RE0T-C6TG de la ROM de EE. UU.
 ($012D06 = NOP en el `beq` tras `tst.b ($FDA8).w`): a la derecha de Options sale "Virtua Racing" al revés. Comprobado
 en Flycast (`VR_CFLAGS="-DVR_AUTOPAD -DVR_AUTOMIRROR"`: la sexta opción y una carrera en espejo bien dibujada).
-Imagen MD5 79bc715f… en la .251, **sin probar en placa**.
+En placa (79bc715f…) los circuitos salían bien invertidos pero el volante iba al revés: en espejo el juego cambia
+izquierda por derecha en la cruceta (bit 7 de $FFFDA8, `read_direction` de analog.c), pero el volante analógico de
+vrde escribe el objetivo de dirección directamente y no pasaba por ahí. `pad_read` invierte ahora el stick cuando
+ese bit está puesto (la repetición guarda el valor ya invertido, así que cuadra). Imagen MD5 55b3096e… en la .251,
+**volante en espejo sin probar en placa**.
 
 **Fallo conocido, sin arreglar: el título.** Al pulsar START en la demo, la ventana azul del título se cierra sobre
 el 3D pero se queda abierta una franja en medio con la última imagen de la demo. Pasa igual con `-DVR_KEEP_BORDERS`:

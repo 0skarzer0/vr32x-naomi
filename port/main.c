@@ -1215,7 +1215,7 @@ static uint16_t pad_read(void)
 	uint16_t b = 0;
 
 	static int last_gas, last_brake;
-	int gas, brake;
+	int gas, brake, steer;
 
 	if (dev == NULL || (st = (cont_state_t *) maple_dev_status(dev)) == NULL)
 		return 0;
@@ -1258,9 +1258,14 @@ static uint16_t pad_read(void)
 	vr_live.joyx = (uint32_t) st->joyx;
 	vr_live.rtrig = gas;
 	vr_live.ltrig = brake;
-	/* en analógico: el stick (-128..127, negativo = izquierda) y los pedales (0..255) */
-	analog_set_input(analog_stick_target(st->joyx * 256, 10),
-		analog_trigger_amount(gas * 128, 8), analog_trigger_amount(brake * 128, 8));
+	/* en analógico: el stick (-128..127, negativo = izquierda) y los pedales (0..255). En el modo espejo el juego
+	 * cambia izquierda por derecha en la cruceta (bit 7 de $FFFDA8), pero el volante analógico de vrde (analog.c)
+	 * escribe el objetivo directamente y no pasa por ahí: se invierte aquí. (La repetición guarda el valor ya
+	 * invertido y se reproduce con el mismo indicador puesto, así que sigue cuadrando.) */
+	steer = analog_stick_target(st->joyx * 256, 10);
+	if (PicoMem.ram[0xfda8 ^ 1] & 0x80)
+		steer = -steer;
+	analog_set_input(steer, analog_trigger_amount(gas * 128, 8), analog_trigger_amount(brake * 128, 8));
 	return b;
 }
 
